@@ -1,0 +1,16 @@
+{
+  "expo": {
+    "name": "SAFEear",
+    "slug": "safeear",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "safeear",
+    "userInterfaceStyle": "dark",
+    "android": {
+      "package": "com.safeear.app",
+      "permissions": ["SEND_SMS", "ACCESS_COARSE_LOCATION", "ACCESS_FINE_LOCATION", "BLUETOOTH_CONNECT", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "POST_NOTIFICATIONS"]
+    },
+    "plugins": ["expo-router", "expo-location"],
+    "experiments": { "typedRoutes": true }
+  }
+}
