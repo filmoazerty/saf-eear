@@ -1,15 +1,18 @@
 import { useEffect, useState } from "react";
 import { Bluetooth, Check, ChevronLeft, Crosshair, Headphones, MapPin, Plus, Settings, ShieldCheck, Siren, Trash2, UserRound, Users, X } from "lucide-react";
 import { toast } from "sonner";
+import { isValidPhone, normalizePhone, parseContacts } from "../../app/safety";
 import "../SafeearMap.css";
 
 type Contact = { id: string; name: string; phone: string };
 type Page = "Carte" | "SOS" | "Contacts" | "Écouteurs" | "Profil" | "Réglages";
 const load = <T,>(key: string, initial: T): T => { try { const value = localStorage.getItem(`safeear.${key}`); return value ? JSON.parse(value) as T : initial; } catch { return initial; } };
+const loadContacts = (): Contact[] => { try { return parseContacts(localStorage.getItem("safeear.contacts")); } catch { return []; } };
+const save = (key: string, value: string) => { try { localStorage.setItem(`safeear.${key}`, value); } catch { toast.error("La sauvegarde locale est indisponible sur cet appareil."); } };
 
 export default function Index() {
   const [page, setPage] = useState<Page>("Carte");
-  const [contacts, setContacts] = useState<Contact[]>(() => load("contacts", []));
+  const [contacts, setContacts] = useState<Contact[]>(loadContacts);
   const [name, setName] = useState(() => load("name", ""));
   const [message, setMessage] = useState(() => load("message", "J’ai besoin d’aide. Voici ma position :"));
   const [position, setPosition] = useState<{ lat: number; lon: number } | null>(null);
@@ -17,17 +20,17 @@ export default function Index() {
   const [contactModal, setContactModal] = useState(false);
   const [contactName, setContactName] = useState("");
   const [contactPhone, setContactPhone] = useState("");
-  useEffect(() => { localStorage.setItem("safeear.contacts", JSON.stringify(contacts)); }, [contacts]);
-  useEffect(() => { localStorage.setItem("safeear.name", JSON.stringify(name)); }, [name]);
-  useEffect(() => { localStorage.setItem("safeear.message", JSON.stringify(message)); }, [message]);
+  useEffect(() => { save("contacts", JSON.stringify(contacts)); }, [contacts]);
+  useEffect(() => { save("name", JSON.stringify(name)); }, [name]);
+  useEffect(() => { save("message", JSON.stringify(message)); }, [message]);
   useEffect(() => {
     if (!navigator.geolocation) { setLocationError("La localisation n’est pas disponible dans ce navigateur."); return; }
     const watcher = navigator.geolocation.watchPosition(({ coords }) => { setPosition({ lat: coords.latitude, lon: coords.longitude }); setLocationError(""); }, error => setLocationError(error.code === 1 ? "Autorise la localisation pour voir ta position." : "Position indisponible pour le moment."), { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 });
     return () => navigator.geolocation.clearWatch(watcher);
   }, []);
   const enableLocation = () => navigator.geolocation?.getCurrentPosition(({ coords }) => { setPosition({ lat: coords.latitude, lon: coords.longitude }); setLocationError(""); }, () => setLocationError("Autorise la localisation dans ton navigateur, puis réessaie."), { enableHighAccuracy: true, timeout: 15000 });
-  const addContact = () => { if (!contactName.trim() || !/^\+?[\d\s()-]{6,}$/.test(contactPhone.trim())) { toast.error("Saisis un nom et un numéro valide."); return; } setContacts(items => [...items, { id: crypto.randomUUID(), name: contactName.trim(), phone: contactPhone.trim() }]); setContactName(""); setContactPhone(""); setContactModal(false); toast.success("Contact enregistré sur cet appareil."); };
-  const sms = (contact: Contact) => { if (!position) { toast.error("La position n’est pas disponible."); return; } if (!confirm(`Préparer un SMS pour ${contact.name} ? Tu confirmeras l’envoi dans ton application SMS.`)) return; const body = `${message} https://maps.google.com/?q=${position.lat},${position.lon}`; window.location.href = `sms:${contact.phone.replace(/[\s()-]/g, "")}?body=${encodeURIComponent(body)}`; };
+  const addContact = () => { if (!contactName.trim() || !isValidPhone(contactPhone)) { toast.error("Saisis un nom et un numéro valide."); return; } setContacts(items => [...items, { id: crypto.randomUUID(), name: contactName.trim(), phone: contactPhone.trim() }]); setContactName(""); setContactPhone(""); setContactModal(false); toast.success("Contact enregistré sur cet appareil."); };
+  const sms = (contact: Contact) => { if (!position) { toast.error("La position n’est pas disponible."); return; } if (!confirm(`Préparer un SMS pour ${contact.name} ? Tu confirmeras l’envoi dans ton application SMS.`)) return; const body = `${message} https://maps.google.com/?q=${position.lat},${position.lon}`; window.location.href = `sms:${normalizePhone(contact.phone)}?body=${encodeURIComponent(body)}`; };
   const mapUrl = position ? `https://www.openstreetmap.org/export/embed.html?bbox=${position.lon - 0.012},${position.lat - 0.008},${position.lon + 0.012},${position.lat + 0.008}&layer=mapnik&marker=${position.lat},${position.lon}` : "";
   const nav: { page: Page; label: string; icon: typeof MapPin }[] = [{ page: "Carte", label: "Carte", icon: MapPin }, { page: "SOS", label: "SOS", icon: Siren }, { page: "Contacts", label: "Contacts", icon: Users }, { page: "Écouteurs", label: "Écouteurs", icon: Headphones }];
   return <div className="safe-app"><header className="safe-header"><button className="safe-brand" onClick={() => setPage("Carte")}><span className="safe-mark"><ShieldCheck size={21}/></span><span>safeear<small>ta sécurité, avec toi</small></span></button><div className="safe-header-actions"><button aria-label="Profil" onClick={() => setPage("Profil")}><UserRound size={21}/></button><button aria-label="Réglages" onClick={() => setPage("Réglages")}><Settings size={20}/></button></div></header>

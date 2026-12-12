@@ -10,9 +10,10 @@
     "build:dev": "vite build --mode development",
     "lint": "eslint .",
     "preview": "vite preview",
+    "test": "vitest run",
     "expo": "expo start",
     "android": "expo run:android",
-    "build:apk": "eas build --platform android --profile preview"
+    "build:apk": "npx eas-cli build --platform android --profile preview"
   },
   "dependencies": {
     "@hookform/resolvers": "^3.9.0",
@@ -57,14 +58,15 @@
     "expo-location": "~19.0.8",
     "expo-modules-core": "~3.0.30",
     "expo-router": "~6.0.24",
+    "expo-sms": "~14.0.8",
     "expo-status-bar": "~3.0.9",
     "input-otp": "^1.2.4",
     "lucide-react": "^0.462.0",
     "lucide-react-native": "0.468.0",
     "next-themes": "^0.3.0",
-    "react": "^19.2.3",
+    "react": "19.1.0",
     "react-day-picker": "^9.13.0",
-    "react-dom": "^19.2.3",
+    "react-dom": "19.1.0",
     "react-hook-form": "^7.53.0",
     "react-native": "~0.81.6",
     "react-native-safe-area-context": "~5.6.2",
@@ -78,6 +80,7 @@
     "tailwind-merge": "^2.5.2",
     "tailwindcss-animate": "^1.0.7",
     "vaul": "^0.9.3",
+    "vitest": "^5.1.2",
     "zod": "^3.25.0"
   },
   "devDependencies": {
@@ -85,8 +88,8 @@
     "@eslint/js": "^9.9.0",
     "@tailwindcss/typography": "^0.5.15",
     "@types/node": "^22.5.5",
-    "@types/react": "^19.2.8",
-    "@types/react-dom": "^19.2.3",
+    "@types/react": "~19.1.17",
+    "@types/react-dom": "~19.1.11",
     "@vitejs/plugin-react-swc": "^4.3.0",
     "autoprefixer": "^10.4.20",
     "eslint": "^9.9.0",

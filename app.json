@@ -8,7 +8,7 @@
     "userInterfaceStyle": "light",
     "android": {
       "package": "com.safeear.app",
-      "permissions": ["SEND_SMS"]
+      "allowBackup": false
     },
     "plugins": ["expo-router", "expo-location"],
     "experiments": { "typedRoutes": true }

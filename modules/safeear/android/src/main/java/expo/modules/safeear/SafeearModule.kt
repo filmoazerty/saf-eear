@@ -4,7 +4,6 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
-import android.telephony.SmsManager
 import android.view.KeyEvent
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -56,19 +55,6 @@ class SafeearModule : Module() {
       session?.isActive = false
       session?.release()
       session = null
-    }
-
-    Function("sendSms") { number: String, message: String ->
-      val manager = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-        appContext.reactContext?.getSystemService(SmsManager::class.java)
-      } else {
-        @Suppress("DEPRECATION")
-        SmsManager.getDefault()
-      } ?: throw IllegalStateException("Service SMS indisponible")
-      val parts = manager.divideMessage(message)
-      if (parts.size > 1) manager.sendMultipartTextMessage(number, null, parts, null, null)
-      else manager.sendTextMessage(number, null, message, null, null)
-      true
     }
 
     OnDestroy {

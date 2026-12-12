@@ -1,13 +1,14 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useEffect, useRef, useState } from "react";
-import { Alert, Linking, Modal, PermissionsAndroid, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { Alert, AppState, BackHandler, KeyboardAvoidingView, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { WebView } from "react-native-webview";
 import * as Location from "expo-location";
+import * as SMS from "expo-sms";
 import { EventEmitter, requireNativeModule } from "expo-modules-core";
-import { Bluetooth, Check, ChevronRight, CircleUserRound, Crosshair, Headphones, House, MapPin, Plus, Settings, ShieldCheck, Siren, Trash2, Users, X } from "lucide-react-native";
+import { createSOSMessage, isValidPhone, normalizePhone, parseClickDelay, parseClickTarget, parseContacts, type Contact, type Coordinates } from "./safety";
+import { Bluetooth, Check, ChevronRight, CircleUserRound, Crosshair, Headphones, House, MapPin, Pencil, Plus, Settings, ShieldCheck, Siren, Trash2, Users, X } from "lucide-react-native";
 
-type Contact = { id: string; name: string; phone: string };
 type Page = "Carte" | "Écouteurs" | "SOS" | "Contacts" | "Profil" | "Réglages";
 type ClickEvent = { count: number };
 type Position = { latitude: number; longitude: number; accuracy: number | null };
@@ -35,33 +36,37 @@ export default function App() {
   const [testMode, setTestMode] = useState(false);
   const [lastDetected, setLastDetected] = useState<number | null>(null);
   const [contactModal, setContactModal] = useState(false);
+  const [editingContactId, setEditingContactId] = useState<string | null>(null);
   const [contactName, setContactName] = useState("");
   const [contactPhone, setContactPhone] = useState("");
   const [loaded, setLoaded] = useState(false);
+  const [storageAvailable, setStorageAvailable] = useState(false);
   const [locationStatus, setLocationStatus] = useState<"searching" | "active" | "denied" | "error">("searching");
   const [locationGranted, setLocationGranted] = useState(false);
+  const [locationWatchKey, setLocationWatchKey] = useState(0);
   const [position, setPosition] = useState<Position | null>(null);
   const [following, setFollowing] = useState(true);
   const [mapReady, setMapReady] = useState(false);
-  const [smsEnabled, setSmsEnabled] = useState(false);
+  const [sosPreparing, setSosPreparing] = useState(false);
   const mapRef = useRef<WebView>(null);
+  const sosPromptOpen = useRef(false);
 
   useEffect(() => {
     Promise.all([AsyncStorage.getItem("safeear.contacts"), AsyncStorage.getItem("safeear.message"), AsyncStorage.getItem("safeear.clickTarget"), AsyncStorage.getItem("safeear.delay"), AsyncStorage.getItem("safeear.displayName")]).then(([savedContacts, savedMessage, savedClicks, savedDelay, savedName]) => {
-      if (savedContacts) setContacts(JSON.parse(savedContacts) as Contact[]);
+      if (savedContacts) setContacts(parseContacts(savedContacts));
       if (savedMessage) setMessage(savedMessage);
-      if (savedClicks) setClickTarget(Number(savedClicks));
-      if (savedDelay) setDelay(Number(savedDelay));
+      if (savedClicks) setClickTarget(parseClickTarget(savedClicks));
+      if (savedDelay) setDelay(parseClickDelay(savedDelay));
       if (savedName) setDisplayName(savedName);
-    }).catch(() => Alert.alert("Données indisponibles", "Les réglages locaux n’ont pas pu être lus.")).finally(() => setLoaded(true));
+      setStorageAvailable(true);
+    }).catch(() => Alert.alert("Données indisponibles", "Les réglages ne sont pas modifiables durablement. Les valeurs précédentes ne seront pas écrasées.")).finally(() => setLoaded(true));
   }, []);
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || !storageAvailable) return;
     AsyncStorage.multiSet([["safeear.contacts", JSON.stringify(contacts)], ["safeear.message", message], ["safeear.clickTarget", String(clickTarget)], ["safeear.delay", String(delay)], ["safeear.displayName", displayName]]).catch(() => Alert.alert("Sauvegarde impossible", "Vérifiez l’espace disponible sur l’appareil."));
-  }, [loaded, contacts, message, clickTarget, delay, displayName]);
+  }, [loaded, storageAvailable, contacts, message, clickTarget, delay, displayName]);
 
   useEffect(() => {
-    if (Platform.OS === "android") PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.SEND_SMS).then(setSmsEnabled).catch(() => {});
     let alive = true;
     const begin = async () => {
       try {
@@ -76,6 +81,19 @@ export default function App() {
     return () => { alive = false; };
   }, []);
   useEffect(() => {
+    const appState = AppState.addEventListener("change", state => {
+      if (state !== "active") return;
+      Location.getForegroundPermissionsAsync().then(permission => {
+        setLocationGranted(permission.granted);
+        setLocationStatus(permission.granted ? "searching" : "denied");
+        if (permission.granted) setLocationWatchKey(key => key + 1);
+        else setPosition(null);
+      }).catch(() => setLocationStatus("error"));
+    });
+    return () => appState.remove();
+  }, []);
+
+  useEffect(() => {
     if (!locationGranted) return;
     let alive = true;
     let subscription: Location.LocationSubscription | null = null;
@@ -84,7 +102,7 @@ export default function App() {
       setLocationStatus("active");
     }).then(watcher => { if (alive) subscription = watcher; else watcher.remove(); }).catch(() => { if (alive) setLocationStatus("error"); });
     return () => { alive = false; subscription?.remove(); };
-  }, [locationGranted]);
+  }, [locationGranted, locationWatchKey]);
 
   useEffect(() => {
     if (!position || !mapReady) return;
@@ -92,22 +110,38 @@ export default function App() {
   }, [position, mapReady, following]);
 
   const sendEmergency = async () => {
-    if (!contacts.length || !native) return;
+    if (sosPromptOpen.current) return;
+    if (!contacts.length) { Alert.alert("Ajoute un contact", "Un destinataire est nécessaire pour préparer un SOS."); return; }
+    if (!message.trim()) { Alert.alert("Message manquant", "Saisis un message avant de préparer le SOS."); return; }
+    sosPromptOpen.current = true;
+    setSosPreparing(true);
     try {
-      if (Platform.OS === "android" && !(await PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.SEND_SMS))) {
-        const allowed = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.SEND_SMS, { title: "Autoriser l’envoi SOS", message: "SAFEear utilise cette autorisation uniquement à votre demande ou après le déclencheur choisi.", buttonPositive: "Autoriser", buttonNegative: "Refuser" });
-        if (allowed !== PermissionsAndroid.RESULTS.GRANTED) { Alert.alert("SMS non envoyé", "L’autorisation SMS a été refusée."); return; }
-      }
-      let mapLink = "";
+      if (!(await SMS.isAvailableAsync())) { sosPromptOpen.current = false; setSosPreparing(false); Alert.alert("SMS indisponible", "Aucune application SMS utilisable n’est disponible sur ce téléphone."); return; }
+      let coordinates: Coordinates | null = null;
       if (locationStatus === "active") {
-        const current = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-        mapLink = ` https://maps.google.com/?q=${current.coords.latitude},${current.coords.longitude}`;
+        try {
+          const current = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+          coordinates = { latitude: current.coords.latitude, longitude: current.coords.longitude };
+        } catch { coordinates = null; }
       }
-      const body = `${message}${mapLink || " (position indisponible)"}`;
-      for (const contact of contacts) native.sendSms(contact.phone.replace(/[\s()-]/g, ""), body);
-      Alert.alert("SOS transmis", `Android a accepté le SMS pour ${contacts.length} contact${contacts.length === 1 ? "" : "s"}. La livraison dépend de votre opérateur.`);
-    } catch { Alert.alert("Envoi impossible", "Vérifiez la permission SMS, la carte SIM et le réseau mobile."); }
+      const body = createSOSMessage(message, coordinates);
+      const recipients = contacts.map(contact => normalizePhone(contact.phone));
+      let confirmationSelected = false;
+      Alert.alert("Vérifie ton SOS", `Le message sera préparé pour ${contacts.length} contact${contacts.length === 1 ? "" : "s"}${coordinates ? " avec ta position" : " sans position"}. Il ne partira qu’après validation dans ton application SMS.`, [
+        { text: "Annuler", style: "cancel", onPress: () => { sosPromptOpen.current = false; setSosPreparing(false); } },
+        { text: "Ouvrir l’application SMS", onPress: () => { confirmationSelected = true; setSosPreparing(false); void SMS.sendSMSAsync(recipients, body).catch(() => Alert.alert("Ouverture impossible", "L’application SMS n’a pas pu être ouverte.")).finally(() => { sosPromptOpen.current = false; }); } },
+      ], { cancelable: true, onDismiss: () => { if (!confirmationSelected) { sosPromptOpen.current = false; setSosPreparing(false); } } });
+    } catch { sosPromptOpen.current = false; setSosPreparing(false); Alert.alert("SOS indisponible", "Le message n’a pas pu être préparé. Réessaie depuis l’écran SOS."); }
   };
+
+  useEffect(() => {
+    const back = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (contactModal) { setContactModal(false); return true; }
+      if (page !== "Carte") { setPage("Carte"); return true; }
+      return false;
+    });
+    return () => back.remove();
+  }, [contactModal, page]);
 
   useEffect(() => {
     if (!emitter || !listening) return;
@@ -135,22 +169,27 @@ export default function App() {
     catch { Alert.alert("Écoute indisponible", "Android n’a pas ouvert de session média."); }
   };
   const startSOSListener = async () => {
-    if (Platform.OS !== "android" || !native) { Alert.alert("Android requis", "Le déclencheur SOS et l’envoi direct ne sont disponibles que dans l’application Android."); return; }
+    if (Platform.OS !== "android" || !native) { Alert.alert("Android requis", "Le déclencheur des écouteurs est disponible uniquement dans l’application Android compilée."); return; }
     if (!contacts.length) { Alert.alert("Ajoutez un contact", "Un destinataire est nécessaire pour activer le SOS automatique.", [{ text: "Voir les contacts", onPress: () => setPage("Contacts") }]); return; }
-    const result = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.SEND_SMS, { title: "Autoriser les SMS SOS", message: "Après le nombre de clics configuré, le SMS part sans confirmation supplémentaire.", buttonPositive: "Autoriser", buttonNegative: "Refuser" });
-    if (result !== PermissionsAndroid.RESULTS.GRANTED) { Alert.alert("Déclencheur désactivé", "Android n’a pas accordé la permission SMS."); return; }
-    setSmsEnabled(true); setTestMode(false);
+    setTestMode(false);
     try { if (!native.startListening(delay)) throw new Error("MediaSession unavailable"); setListening(true); }
     catch { Alert.alert("Écouteurs non pris en charge", "Android n’a pas démarré la session média."); }
   };
   const stopListening = () => { native?.stopListening(); setListening(false); setTestMode(false); };
+  const openContactModal = (contact?: Contact) => {
+    setEditingContactId(contact?.id ?? null);
+    setContactName(contact?.name ?? "");
+    setContactPhone(contact?.phone ?? "");
+    setContactModal(true);
+  };
   const addContact = () => {
-    if (!contactName.trim() || !/^\+?[\d\s()-]{6,}$/.test(contactPhone.trim())) { Alert.alert("Vérifiez le contact", "Saisissez un nom et un numéro valide."); return; }
-    setContacts(current => [...current, { id: `${Date.now()}-${contactPhone}`, name: contactName.trim(), phone: contactPhone.trim() }]);
-    setContactName(""); setContactPhone(""); setContactModal(false);
+    if (!contactName.trim() || !isValidPhone(contactPhone)) { Alert.alert("Vérifiez le contact", "Saisissez un nom et un numéro valide."); return; }
+    const updated = { id: editingContactId ?? `${Date.now()}-${contactPhone}`, name: contactName.trim(), phone: contactPhone.trim() };
+    setContacts(current => editingContactId ? current.map(contact => contact.id === editingContactId ? updated : contact) : [...current, updated]);
+    setContactName(""); setContactPhone(""); setEditingContactId(null); setContactModal(false);
   };
   const centerMap = () => { if (!position) { void requestLocationAgain(); return; } setFollowing(true); mapRef.current?.injectJavaScript(`window.updatePosition(${position.latitude},${position.longitude},true);true;`); };
-  const resetLocalData = () => Alert.alert("Effacer les données locales ?", "Les contacts, le message et les réglages SAFEear seront supprimés de cet appareil.", [{ text: "Annuler", style: "cancel" }, { text: "Effacer", style: "destructive", onPress: () => { stopListening(); setContacts([]); setMessage(initialMessage); setClickTarget(3); setDelay(1600); setDisplayName(""); void AsyncStorage.multiRemove(["safeear.contacts", "safeear.message", "safeear.clickTarget", "safeear.delay", "safeear.displayName"]); } }]);
+  const resetLocalData = () => Alert.alert("Effacer les données locales ?", "Les contacts, le message et les réglages SAFEear seront supprimés de cet appareil.", [{ text: "Annuler", style: "cancel" }, { text: "Effacer", style: "destructive", onPress: () => { stopListening(); setContacts([]); setMessage(initialMessage); setClickTarget(3); setDelay(1600); setDisplayName(""); void AsyncStorage.multiRemove(["safeear.contacts", "safeear.message", "safeear.clickTarget", "safeear.delay", "safeear.displayName"]).catch(() => Alert.alert("Données non effacées", "Le stockage local n’a pas pu être modifié.")); } }]);
 
   return <SafeAreaView style={s.root} edges={["top", "bottom"]}>
     <View style={s.header}><Pressable style={s.brandGroup} onPress={() => setPage("Carte")}><View style={s.brandMark}><ShieldCheck size={21} color={pink}/></View><View><Text style={s.brand}>safeear</Text><Text style={s.brandSub}>ta sécurité, avec toi</Text></View></Pressable><View style={s.topActions}><Pressable accessibilityLabel="Profil" onPress={() => setPage("Profil")} style={s.topIcon}><CircleUserRound size={23} color="#21171d"/></Pressable><Pressable accessibilityLabel="Réglages" onPress={() => setPage("Réglages")} style={s.topIcon}><Settings size={22} color="#21171d"/></Pressable></View></View>
@@ -162,21 +201,21 @@ export default function App() {
     </View> : <ScrollView contentContainerStyle={s.pageContent} keyboardShouldPersistTaps="handled">
       {page === "Écouteurs" && <>
         <Title kicker="DÉCLENCHEUR" title="Écouteurs" description="Configure les clics que ton casque transmet réellement à Android."/>
-        <View style={s.card}><Text style={s.fieldLabel}>NOMBRE DE CLICS</Text><View style={s.stepper}><Pressable accessibilityLabel="Diminuer les clics" style={s.stepButton} onPress={() => setClickTarget(value => Math.max(1, value - 1))}><Text style={s.stepText}>−</Text></Pressable><Text style={s.stepValue}>{clickTarget}<Text style={s.stepUnit}> clics</Text></Text><Pressable accessibilityLabel="Augmenter les clics" style={s.stepButton} onPress={() => setClickTarget(value => Math.min(8, value + 1))}><Text style={s.stepText}>+</Text></Pressable></View><Text style={s.fieldLabel}>DÉLAI ENTRE LES CLICS</Text><View style={s.choiceRow}>{[1000, 1600, 2500].map(value => <Pressable key={value} onPress={() => { setDelay(value); if (listening) native?.startListening(value); }} style={[s.choice, delay === value && s.choiceSelected]}><Text style={[s.choiceText, delay === value && s.choiceTextSelected]}>{value === 1000 ? "1 s" : `${(value / 1000).toFixed(1)} s`}</Text></Pressable>)}</View><View style={s.divider}/><Text style={s.bodyCopy}>Commence par tester les clics sans envoyer de message. La disponibilité dépend du casque et d’Android.</Text><Pressable onPress={testMode ? stopListening : startTest} style={s.secondaryButton}><Text style={s.secondaryText}>{testMode ? "Arrêter le test" : "Tester sans envoyer"}</Text></Pressable>{lastDetected !== null && <Text style={s.detected}>Android a reçu {lastDetected} clic{lastDetected === 1 ? "" : "s"}.</Text>}<Pressable onPress={listening && !testMode ? stopListening : startSOSListener} style={[s.primaryButton, listening && !testMode && s.stopButton]}><Text style={s.primaryButtonText}>{listening && !testMode ? "Désactiver le SOS automatique" : "Activer le SOS automatique"}</Text><ChevronRight size={17} color="white"/></Pressable><Text style={s.footnote}>L’envoi est immédiat après le déclencheur et nécessite l’autorisation SMS. La réception des clics en arrière-plan n’est pas garantie.</Text></View>
+        <View style={s.card}><Text style={s.fieldLabel}>NOMBRE DE CLICS</Text><View style={s.stepper}><Pressable accessibilityLabel="Diminuer les clics" style={s.stepButton} onPress={() => setClickTarget(value => Math.max(1, value - 1))}><Text style={s.stepText}>−</Text></Pressable><Text style={s.stepValue}>{clickTarget}<Text style={s.stepUnit}> clics</Text></Text><Pressable accessibilityLabel="Augmenter les clics" style={s.stepButton} onPress={() => setClickTarget(value => Math.min(8, value + 1))}><Text style={s.stepText}>+</Text></Pressable></View><Text style={s.fieldLabel}>DÉLAI ENTRE LES CLICS</Text><View style={s.choiceRow}>{[1000, 1600, 2500].map(value => <Pressable key={value} onPress={() => { setDelay(value); if (listening) native?.startListening(value); }} style={[s.choice, delay === value && s.choiceSelected]}><Text style={[s.choiceText, delay === value && s.choiceTextSelected]}>{value === 1000 ? "1 s" : `${(value / 1000).toFixed(1)} s`}</Text></Pressable>)}</View><View style={s.divider}/><Text style={s.bodyCopy}>Commence par tester les clics sans envoyer de message. La disponibilité dépend du casque et d’Android.</Text><Pressable onPress={testMode ? stopListening : startTest} style={s.secondaryButton}><Text style={s.secondaryText}>{testMode ? "Arrêter le test" : "Tester sans envoyer"}</Text></Pressable>{lastDetected !== null && <Text style={s.detected}>Android a reçu {lastDetected} clic{lastDetected === 1 ? "" : "s"}.</Text>}<Pressable onPress={listening && !testMode ? stopListening : startSOSListener} style={[s.primaryButton, listening && !testMode && s.stopButton]}><Text style={s.primaryButtonText}>{listening && !testMode ? "Désactiver le SOS automatique" : "Activer le SOS automatique"}</Text><ChevronRight size={17} color="white"/></Pressable><Text style={s.footnote}>Après le déclencheur, SAFEear demande une confirmation puis ouvre l’application SMS. La session active peut intercepter les commandes de lecture ; teste avec ton lecteur. L’écoute en arrière-plan n’est pas garantie.</Text></View>
       </>}
-      {page === "SOS" && <><Title kicker="À PORTÉE DE MAIN" title="SOS" description="Un message prêt pour tes contacts de confiance."/><View style={s.card}><Text style={s.fieldLabel}>MESSAGE</Text><TextInput value={message} onChangeText={setMessage} multiline style={s.messageInput} placeholderTextColor="#8b7d84"/><View style={s.locationRow}><MapPin size={18} color={pink}/><View style={{ flex: 1 }}><Text style={s.rowTitle}>Position en direct</Text><Text style={s.rowSub}>{position ? "Ajoutée au moment de l’envoi" : "Sera omise si indisponible"}</Text></View><Check size={18} color={pink}/></View><Text style={s.fieldLabel}>DESTINATAIRES · {contacts.length}</Text>{contacts.length ? contacts.map(contact => <ContactRow key={contact.id} contact={contact} onDelete={() => deleteContact(contact.id, contacts, setContacts)}/>) : <Text style={s.rowSub}>Ajoute d’abord une personne de confiance.</Text>}<Pressable disabled={!contacts.length} style={[s.primaryButton, s.sendButton, !contacts.length && s.disabled]} onPress={() => Alert.alert("Envoyer le SOS ?", "Le SMS sera envoyé aux contacts affichés. Tu devras confirmer cette action.", [{ text: "Annuler", style: "cancel" }, { text: "Envoyer", style: "destructive", onPress: () => void sendEmergency() }])}><Siren size={18} color="white"/><Text style={s.primaryButtonText}>Envoyer un SOS</Text></Pressable></View></>}
-      {page === "Contacts" && <><Title kicker="TON CERCLE DE CONFIANCE" title="Contacts" description="Les personnes qui recevront ton SOS."/><Pressable style={s.addContact} onPress={() => setContactModal(true)}><Plus color="white" size={19}/><Text style={s.primaryButtonText}>Ajouter un contact</Text></Pressable>{contacts.length ? contacts.map(contact => <ContactRow key={contact.id} contact={contact} onDelete={() => deleteContact(contact.id, contacts, setContacts)}/>) : <View style={s.empty}><Users size={24} color={pink}/><Text style={s.emptyTitle}>Commence par une personne de confiance</Text><Text style={s.rowSub}>Son numéro restera enregistré uniquement sur ce téléphone.</Text></View>}</>}
+      {page === "SOS" && <><Title kicker="À PORTÉE DE MAIN" title="SOS" description="Vérifie le message, puis confirme son ouverture dans ton application SMS."/><View style={s.card}><Text style={s.fieldLabel}>MESSAGE</Text><TextInput value={message} onChangeText={setMessage} multiline style={s.messageInput} placeholderTextColor="#8b7d84"/><View style={s.locationRow}><MapPin size={18} color={pink}/><View style={{ flex: 1 }}><Text style={s.rowTitle}>Position en direct</Text><Text style={s.rowSub}>{position ? "Ajoutée au moment de l’envoi" : "Sera omise si indisponible"}</Text></View><Check size={18} color={pink}/></View><Text style={s.fieldLabel}>DESTINATAIRES · {contacts.length}</Text>{contacts.length ? contacts.map(contact => <ContactRow key={contact.id} contact={contact} onDelete={() => deleteContact(contact.id, contacts, setContacts)}/>) : <Text style={s.rowSub}>Ajoute d’abord une personne de confiance.</Text>}<Pressable disabled={!contacts.length || sosPreparing} style={[s.primaryButton, s.sendButton, (!contacts.length || sosPreparing) && s.disabled]} onPress={() => void sendEmergency()}><Siren size={18} color="white"/><Text style={s.primaryButtonText}>{sosPreparing ? "Préparation…" : "Envoyer un SOS"}</Text></Pressable></View></>}
+      {page === "Contacts" && <><Title kicker="TON CERCLE DE CONFIANCE" title="Contacts" description="Les personnes qui recevront ton SOS."/><Pressable style={s.addContact} onPress={() => openContactModal()}><Plus color="white" size={19}/><Text style={s.primaryButtonText}>Ajouter un contact</Text></Pressable>{contacts.length ? contacts.map(contact => <ContactRow key={contact.id} contact={contact} onEdit={() => openContactModal(contact)} onDelete={() => deleteContact(contact.id, contacts, setContacts)}/>) : <View style={s.empty}><Users size={24} color={pink}/><Text style={s.emptyTitle}>Commence par une personne de confiance</Text><Text style={s.rowSub}>Son numéro restera enregistré uniquement sur ce téléphone.</Text></View>}</>}
       {page === "Profil" && <><Title kicker="TON ESPACE" title="Profil" description="Personnalise ton expérience SAFEear."/><View style={s.card}><View style={s.profileAvatar}><CircleUserRound size={31} color={pink}/></View><Text style={s.fieldLabel}>COMMENT T’APPELLES-TU ?</Text><TextInput value={displayName} onChangeText={setDisplayName} style={s.input} placeholder="Ton prénom" placeholderTextColor="#9b8b93"/><Text style={s.footnote}>Ton prénom est enregistré uniquement sur ton téléphone.</Text></View></>}
-      {page === "Réglages" && <><Title kicker="CONFIDENTIALITÉ" title="Réglages" description="Tu gardes le contrôle de tes données et autorisations."/><View style={s.card}><View style={s.settingRow}><View style={s.settingIcon}><MapPin size={18} color={pink}/></View><View style={{ flex: 1 }}><Text style={s.rowTitle}>Localisation</Text><Text style={s.rowSub}>{locationStatus === "active" ? "Active pendant l’utilisation" : "À autoriser pour la carte"}</Text></View><Pressable onPress={requestLocationAgain} style={s.textButton}><Text style={s.textButtonLabel}>Vérifier</Text></Pressable></View><View style={s.settingRow}><View style={s.settingIcon}><Bluetooth size={18} color={pink}/></View><View style={{ flex: 1 }}><Text style={s.rowTitle}>Commandes écouteurs</Text><Text style={s.rowSub}>Seulement les événements média accessibles</Text></View><ChevronRight size={17} color="#9b8b93"/></View><View style={s.settingRow}><View style={s.settingIcon}><Siren size={18} color={pink}/></View><View style={{ flex: 1 }}><Text style={s.rowTitle}>Permission SMS</Text><Text style={s.rowSub}>{smsEnabled ? "Autorisée sur cet appareil" : "Demandée à l’activation du SOS"}</Text></View></View></View><Pressable style={s.resetButton} onPress={resetLocalData}><Text style={s.resetButtonText}>Effacer mes données locales</Text></Pressable><Text style={s.footnote}>La carte OpenStreetMap nécessite une connexion internet. La localisation est fournie par Android.</Text></>}
+      {page === "Réglages" && <><Title kicker="CONFIDENTIALITÉ" title="Réglages" description="Tu gardes le contrôle de tes données et autorisations."/><View style={s.card}><View style={s.settingRow}><View style={s.settingIcon}><MapPin size={18} color={pink}/></View><View style={{ flex: 1 }}><Text style={s.rowTitle}>Localisation</Text><Text style={s.rowSub}>{locationStatus === "active" ? "Active pendant l’utilisation" : "À autoriser pour la carte"}</Text></View><Pressable onPress={requestLocationAgain} style={s.textButton}><Text style={s.textButtonLabel}>Vérifier</Text></Pressable></View><View style={s.settingRow}><View style={s.settingIcon}><Bluetooth size={18} color={pink}/></View><View style={{ flex: 1 }}><Text style={s.rowTitle}>Commandes écouteurs</Text><Text style={s.rowSub}>Seulement les événements média accessibles</Text></View><ChevronRight size={17} color="#9b8b93"/></View><View style={s.settingRow}><View style={s.settingIcon}><Siren size={18} color={pink}/></View><View style={{ flex: 1 }}><Text style={s.rowTitle}>Application SMS</Text><Text style={s.rowSub}>Confirmation finale avant envoi</Text></View></View></View><Pressable style={s.resetButton} onPress={resetLocalData}><Text style={s.resetButtonText}>Effacer mes données locales</Text></Pressable><Text style={s.footnote}>La carte OpenStreetMap nécessite une connexion internet. La localisation est fournie par Android.</Text></>}
     </ScrollView>}
     <View style={s.bottomNav}>{tabs.map(({ name, label, icon: Icon }) => <Pressable accessibilityRole="button" key={name} onPress={() => setPage(name)} style={s.tab}><Icon size={20} color={page === name ? pink : "#8e858b"}/><Text style={[s.tabLabel, page === name && s.tabLabelActive]}>{label}</Text></Pressable>)}</View>
-    <Modal visible={contactModal} transparent animationType="fade" onRequestClose={() => setContactModal(false)}><View style={s.modalShade}><View style={s.modal}><View style={s.modalHeader}><View><Text style={s.modalTitle}>Ajouter un contact</Text><Text style={s.rowSub}>Enregistré uniquement sur cet appareil.</Text></View><Pressable accessibilityLabel="Fermer" onPress={() => setContactModal(false)}><X size={21} color="#55444d"/></Pressable></View><TextInput value={contactName} onChangeText={setContactName} placeholder="Nom" placeholderTextColor="#9b8b93" style={s.input}/><TextInput value={contactPhone} onChangeText={setContactPhone} placeholder="Numéro de téléphone" placeholderTextColor="#9b8b93" keyboardType="phone-pad" style={s.input}/><View style={s.modalActions}><Pressable style={s.secondaryButton} onPress={() => setContactModal(false)}><Text style={s.secondaryText}>Annuler</Text></Pressable><Pressable style={s.primaryButton} onPress={addContact}><Text style={s.primaryButtonText}>Enregistrer</Text></Pressable></View></View></View></Modal>
+    <Modal visible={contactModal} transparent animationType="fade" onRequestClose={() => setContactModal(false)}><KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : "height"} style={s.modalShade}><View style={s.modal}><View style={s.modalHeader}><View><Text style={s.modalTitle}>{editingContactId ? "Modifier le contact" : "Ajouter un contact"}</Text><Text style={s.rowSub}>Enregistré uniquement sur cet appareil.</Text></View><Pressable accessibilityLabel="Fermer" onPress={() => setContactModal(false)}><X size={21} color="#55444d"/></Pressable></View><TextInput value={contactName} onChangeText={setContactName} placeholder="Nom" placeholderTextColor="#9b8b93" style={s.input}/><TextInput value={contactPhone} onChangeText={setContactPhone} placeholder="Numéro de téléphone" placeholderTextColor="#9b8b93" keyboardType="phone-pad" style={s.input}/><View style={s.modalActions}><Pressable style={s.secondaryButton} onPress={() => setContactModal(false)}><Text style={s.secondaryText}>Annuler</Text></Pressable><Pressable style={s.primaryButton} onPress={addContact}><Text style={s.primaryButtonText}>{editingContactId ? "Enregistrer" : "Ajouter"}</Text></Pressable></View></View></KeyboardAvoidingView></Modal>
   </SafeAreaView>;
 }
 
 function deleteContact(id: string, contacts: Contact[], setContacts: (contacts: Contact[]) => void) { const contact = contacts.find(item => item.id === id); if (!contact) return; Alert.alert("Supprimer ce contact ?", contact.name, [{ text: "Annuler", style: "cancel" }, { text: "Supprimer", style: "destructive", onPress: () => setContacts(contacts.filter(item => item.id !== id)) }]); }
 function Title({ kicker, title, description }: { kicker: string; title: string; description: string }) { return <View style={s.pageTitle}><Text style={s.kicker}>{kicker}</Text><Text style={s.heading}>{title}</Text><Text style={s.description}>{description}</Text></View>; }
-function ContactRow({ contact, onDelete }: { contact: Contact; onDelete: () => void }) { return <View style={s.contactRow}><View style={s.contactAvatar}><Text style={s.contactInitial}>{contact.name.charAt(0).toUpperCase()}</Text></View><View style={{ flex: 1 }}><Text style={s.rowTitle}>{contact.name}</Text><Text style={s.rowSub}>{contact.phone}</Text></View><Pressable accessibilityLabel={`Supprimer ${contact.name}`} onPress={onDelete} style={s.iconAction}><Trash2 size={17} color="#9a8b92"/></Pressable></View>; }
+function ContactRow({ contact, onDelete, onEdit }: { contact: Contact; onDelete: () => void; onEdit?: () => void }) { return <View style={s.contactRow}><View style={s.contactAvatar}><Text style={s.contactInitial}>{contact.name.charAt(0).toUpperCase()}</Text></View><View style={{ flex: 1 }}><Text style={s.rowTitle}>{contact.name}</Text><Text style={s.rowSub}>{contact.phone}</Text></View>{onEdit && <Pressable accessibilityLabel={`Modifier ${contact.name}`} onPress={onEdit} style={s.iconAction}><Pencil size={16} color={pink}/></Pressable>}<Pressable accessibilityLabel={`Supprimer ${contact.name}`} onPress={onDelete} style={s.iconAction}><Trash2 size={17} color="#9a8b92"/></Pressable></View>; }
 
 const s = StyleSheet.create({
   root: { flex: 1, backgroundColor: "#ffffff" }, header: { height: 62, paddingHorizontal: 19, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderBottomWidth: 1, borderBottomColor: "#f4edf1" }, brandGroup: { flexDirection: "row", alignItems: "center", gap: 9 }, brandMark: { width: 35, height: 35, alignItems: "center", justifyContent: "center" }, brand: { color: "#1c171a", fontSize: 17, fontWeight: "800", letterSpacing: -.6 }, brandSub: { color: "#897a82", fontSize: 9, marginTop: 1 }, topActions: { flexDirection: "row", alignItems: "center", gap: 17 }, topIcon: { width: 34, height: 40, alignItems: "center", justifyContent: "center" }, mapScreen: { flex: 1, position: "relative", backgroundColor: "#f4f1f3" }, webMap: { flex: 1, backgroundColor: "#f4f1f3" }, mapStatus: { position: "absolute", top: 13, left: 13, right: 13, backgroundColor: "#ffffff", borderRadius: 18, padding: 12, flexDirection: "row", alignItems: "center", gap: 10, elevation: 3, shadowColor: "#27151e", shadowOpacity: .1, shadowRadius: 12, shadowOffset: { width: 0, height: 4 } }, locationDot: { width: 9, height: 9, borderRadius: 5, backgroundColor: "#d2c8ce" }, locationDotActive: { backgroundColor: pink }, mapStatusTitle: { color: "#21191e", fontSize: 12, fontWeight: "700" }, mapStatusSub: { color: "#8c7d85", fontSize: 9, marginTop: 3 }, mapCenter: { width: 38, height: 38, alignItems: "center", justifyContent: "center" }, locationPrompt: { position: "absolute", bottom: 69, left: 13, right: 13, backgroundColor: "white", borderRadius: 18, padding: 14, flexDirection: "row", alignItems: "center", gap: 10, elevation: 4, shadowColor: "#27151e", shadowOpacity: .12, shadowRadius: 12, shadowOffset: { width: 0, height: 4 } }, promptTitle: { color: "#21191e", fontSize: 12, fontWeight: "700" }, promptSub: { color: "#82747c", fontSize: 9, lineHeight: 14, marginTop: 4 }, promptButton: { backgroundColor: primary, paddingHorizontal: 13, paddingVertical: 9, borderRadius: 12 }, promptButtonText: { color: "white", fontSize: 10, fontWeight: "700" }, mapSOS: { position: "absolute", bottom: 84, right: 16, width: 58, height: 58, borderRadius: 29, backgroundColor: primary, alignItems: "center", justifyContent: "center", elevation: 4, shadowColor: "#7d1743", shadowOpacity: .23, shadowRadius: 10, shadowOffset: { width: 0, height: 4 } }, mapSOSText: { color: "white", fontSize: 9, fontWeight: "800", marginTop: 2 }, mapAttribution: { position: "absolute", bottom: 5, left: 7, color: "#71666c", fontSize: 8, backgroundColor: "#ffffffd9", paddingHorizontal: 5, paddingVertical: 2, overflow: "hidden", borderRadius: 4 }, bottomNav: { height: 58, borderTopWidth: 1, borderTopColor: "#f3edf0", backgroundColor: "white", flexDirection: "row", alignItems: "center", justifyContent: "space-around", paddingHorizontal: 6 }, tab: { flex: 1, alignItems: "center", justifyContent: "center", gap: 4, minHeight: 52 }, tabLabel: { color: "#93878d", fontSize: 9, fontWeight: "500" }, tabLabelActive: { color: primary, fontWeight: "700" }, pageContent: { paddingHorizontal: 21, paddingTop: 22, paddingBottom: 26 }, pageTitle: { marginBottom: 20 }, kicker: { color: pink, fontSize: 9, fontWeight: "800", letterSpacing: 1.2 }, heading: { color: "#21191e", fontSize: 28, fontWeight: "800", letterSpacing: -.7, marginTop: 7 }, description: { color: "#75676e", fontSize: 12, lineHeight: 18, marginTop: 5 }, card: { backgroundColor: "#fff", borderRadius: 18, padding: 17, shadowColor: "#321d28", shadowOpacity: .06, shadowRadius: 14, shadowOffset: { width: 0, height: 5 }, elevation: 2 }, fieldLabel: { color: "#8a7881", fontSize: 9, fontWeight: "800", letterSpacing: 1, marginBottom: 10, marginTop: 6 }, stepper: { height: 54, flexDirection: "row", alignItems: "center", justifyContent: "space-between", backgroundColor: "#fff6fa", borderRadius: 16, paddingHorizontal: 7 }, stepButton: { width: 42, height: 42, alignItems: "center", justifyContent: "center", borderRadius: 14, backgroundColor: "#fce5ef" }, stepText: { color: primary, fontSize: 24, fontWeight: "500" }, stepValue: { color: "#231a1f", fontSize: 20, fontWeight: "800" }, stepUnit: { color: "#82737b", fontSize: 11, fontWeight: "500" }, choiceRow: { flexDirection: "row", gap: 8 }, choice: { flex: 1, paddingVertical: 11, alignItems: "center", backgroundColor: "#fff7fa", borderRadius: 12 }, choiceSelected: { backgroundColor: "#f9dbe8" }, choiceText: { color: "#82747b", fontSize: 11 }, choiceTextSelected: { color: primary, fontWeight: "800" }, divider: { height: 1, backgroundColor: "#f2e9ee", marginVertical: 15 }, bodyCopy: { color: "#71636a", fontSize: 11, lineHeight: 17, marginBottom: 10 }, secondaryButton: { minHeight: 45, alignItems: "center", justifyContent: "center", backgroundColor: "#fff3f8", borderRadius: 14, marginTop: 8, paddingHorizontal: 13 }, secondaryText: { color: primary, fontWeight: "700", fontSize: 11 }, detected: { color: primary, textAlign: "center", fontSize: 11, marginVertical: 11 }, primaryButton: { minHeight: 48, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 9, backgroundColor: primary, borderRadius: 15, paddingHorizontal: 15, marginTop: 10 }, primaryButtonText: { color: "white", fontSize: 12, fontWeight: "700", flex: 1 }, stopButton: { backgroundColor: "#33252c" }, footnote: { color: "#897b82", fontSize: 9, lineHeight: 14, marginTop: 13 }, messageInput: { minHeight: 92, textAlignVertical: "top", backgroundColor: "#fff8fb", borderRadius: 14, padding: 12, color: "#24191f", fontSize: 12, lineHeight: 18 }, locationRow: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 13, borderBottomWidth: 1, borderBottomColor: "#f2e9ee" }, rowTitle: { color: "#271e23", fontSize: 12, fontWeight: "700" }, rowSub: { color: "#897b82", fontSize: 10, marginTop: 4 }, sendButton: { marginTop: 17 }, disabled: { opacity: .42 }, addContact: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 9, backgroundColor: primary, borderRadius: 15, paddingHorizontal: 14, marginBottom: 12 }, contactRow: { flexDirection: "row", alignItems: "center", gap: 11, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: "#f2e9ee" }, contactAvatar: { width: 39, height: 39, borderRadius: 20, backgroundColor: "#fce5ef", alignItems: "center", justifyContent: "center" }, contactInitial: { color: primary, fontSize: 14, fontWeight: "800" }, iconAction: { padding: 10 }, empty: { alignItems: "center", padding: 27, gap: 11, backgroundColor: "#fff8fb", borderRadius: 18 }, emptyTitle: { color: "#271e23", textAlign: "center", fontSize: 13, fontWeight: "700" }, profileAvatar: { width: 72, height: 72, alignItems: "center", justifyContent: "center", backgroundColor: "#fff0f6", borderRadius: 36, alignSelf: "center", marginBottom: 8 }, input: { minHeight: 46, paddingHorizontal: 12, borderRadius: 13, backgroundColor: "#fff7fa", color: "#271e23", fontSize: 12 }, settingRow: { flexDirection: "row", alignItems: "center", gap: 11, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: "#f2e9ee" }, settingIcon: { width: 34, height: 34, alignItems: "center", justifyContent: "center" }, textButton: { paddingHorizontal: 8, paddingVertical: 10 }, textButtonLabel: { color: primary, fontSize: 10, fontWeight: "800" }, resetButton: { marginTop: 20, padding: 13, alignItems: "center" }, resetButtonText: { color: "#9e294b", fontSize: 11, fontWeight: "700" }, modalShade: { flex: 1, justifyContent: "center", padding: 20, backgroundColor: "#1b111a66" }, modal: { backgroundColor: "white", borderRadius: 22, padding: 19, shadowColor: "#311d27", shadowOpacity: .16, shadowRadius: 22, shadowOffset: { width: 0, height: 10 }, elevation: 7 }, modalHeader: { flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 9 }, modalTitle: { color: "#21191e", fontSize: 17, fontWeight: "800" }, modalActions: { flexDirection: "row", justifyContent: "flex-end", gap: 8, marginTop: 12 }
