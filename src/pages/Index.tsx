@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import "../App.css";
+import "../SafeearTheme.css";
 import { Activity, AudioLines, Bluetooth, Check, ChevronRight, CircleHelp, Clock3, Headphones, Heart, Home, MapPin, Mic, Pause, Play, Plus, Settings, Shield, ShieldCheck, Siren, Trash2, Users, Workflow, X } from "lucide-react";
 import { toast } from "sonner";
 
 type Contact = { id: string; name: string; phone: string };
 type Recording = { id: string; name: string; date: string; duration: number; url: string };
 type Page = "Accueil" | "Écouteurs" | "Automatisations" | "Actions SOS" | "Enregistrements" | "Contacts" | "Réglages";
-const pages: { name: Page; icon: typeof Home }[] = [{ name: "Accueil", icon: Home }, { name: "Écouteurs", icon: Headphones }, { name: "Automatisations", icon: Workflow }, { name: "Actions SOS", icon: Siren }, { name: "Enregistrements", icon: Mic }, { name: "Contacts", icon: Users }, { name: "Réglages", icon: Settings }];
+const pages: { name: Page; icon: typeof Home }[] = [{ name: "Accueil", icon: Home }, { name: "Écouteurs", icon: Headphones }, { name: "Actions SOS", icon: Siren }, { name: "Contacts", icon: Users }, { name: "Réglages", icon: Settings }];
 const read = <T,>(key: string, initial: T): T => { try { const value = localStorage.getItem(`safeear.${key}`); return value ? JSON.parse(value) as T : initial; } catch { return initial; } };
 
 export default function Index() {

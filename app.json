@@ -8,7 +8,7 @@
     "userInterfaceStyle": "dark",
     "android": {
       "package": "com.safeear.app",
-      "permissions": ["SEND_SMS", "ACCESS_COARSE_LOCATION", "ACCESS_FINE_LOCATION", "BLUETOOTH_CONNECT", "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "POST_NOTIFICATIONS"]
+      "permissions": ["SEND_SMS"]
     },
     "plugins": ["expo-router", "expo-location"],
     "experiments": { "typedRoutes": true }
