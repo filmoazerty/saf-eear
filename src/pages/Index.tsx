@@ -3,7 +3,7 @@ import { Capacitor, type PluginListenerHandle } from "@capacitor/core";
 import { Bluetooth, Check, ChevronLeft, Crosshair, Headphones, MapPin, Minus, Plus, Settings, Shield, ShieldCheck, Siren, Trash2, UserRound, Users, X } from "lucide-react";
 import { toast } from "sonner";
 import { isValidPhone, normalizePhone, parseClickDelay, parseContacts } from "../../app/safety";
-import { SafeearNative, type LocationFix, type MediaButtonRules } from "../native/SafeearNative";
+import { SafeearNative, type LocationFix, type MediaButtonRules, type MediaKey } from "../native/SafeearNative";
 import "../SafeearMap.css";
 
 type Contact = { id: string; name: string; phone: string };
@@ -18,6 +18,19 @@ const nav: { page: Page; label: string; icon: typeof MapPin }[] = [
   { page: "Contacts", label: "Contacts", icon: Users },
   { page: "Écouteurs", label: "Écouteurs", icon: Headphones },
 ];
+const mediaButtonLabels: Record<MediaKey, string> = {
+  playPause: "Lecture / Pause",
+  next: "Piste suivante",
+  previous: "Piste précédente",
+  fastForward: "Avance rapide",
+  rewind: "Retour rapide",
+};
+const loadButtonRules = (): MediaButtonRules => {
+  const defaults: MediaButtonRules = { playPause: 3, next: 0, previous: 0, fastForward: 0, rewind: 0, leftSource: "off", leftClicks: 3 };
+  const saved = load<Partial<MediaButtonRules>>("buttonRules", {});
+  const source: MediaButtonRules["leftSource"] = (["off", "playPause", "next", "previous", "fastForward", "rewind"] as const).includes(saved.leftSource ?? "off") ? saved.leftSource ?? "off" : "off";
+  return { ...defaults, ...saved, leftSource: source, leftClicks: saved.leftClicks === 4 ? 4 : 3 };
+};
 
 export default function Index() {
   const [page, setPage] = useState<Page>("Carte");
@@ -30,10 +43,11 @@ export default function Index() {
   const [contactModal, setContactModal] = useState(false);
   const [contactName, setContactName] = useState("");
   const [contactPhone, setContactPhone] = useState("");
-  const [buttonRules, setButtonRules] = useState<MediaButtonRules>(() => load("buttonRules", { playPause: 3, next: 0, previous: 0, fastForward: 0, rewind: 0 }));
+  const [buttonRules, setButtonRules] = useState<MediaButtonRules>(loadButtonRules);
   const [delay, setDelay] = useState(() => parseClickDelay(String(load("delay", 1600))));
   const [listening, setListening] = useState(false);
   const [lastDetected, setLastDetected] = useState<number | null>(null);
+  const [lastDetectedButton, setLastDetectedButton] = useState<MediaKey | null>(null);
   const [automaticSOS, setAutomaticSOS] = useState(false);
   const [bluetoothConnected, setBluetoothConnected] = useState<boolean | null>(null);
   const nativeLocationHandle = useRef<PluginListenerHandle | null>(null);
@@ -159,7 +173,7 @@ export default function Index() {
   useEffect(() => {
     if (!isNative) return;
     let handle: PluginListenerHandle | null = null;
-    SafeearNative.addListener("headsetClicks", ({ count }) => setLastDetected(count)).then(listener => { handle = listener; });
+    SafeearNative.addListener("headsetClicks", ({ count, button }) => { setLastDetected(count); setLastDetectedButton(button); }).then(listener => { handle = listener; });
     return () => { handle?.remove(); };
   }, [isNative]);
 
@@ -187,6 +201,28 @@ export default function Index() {
     }
   };
 
+  const requestAutomaticPermissions = async () => {
+    const location = await SafeearNative.requestLocationPermission();
+    if (!location.granted) {
+      toast.error("Autorise la localisation pour SAFEear dans les paramètres Android.");
+      if (window.confirm("Ouvrir les paramètres Android de SAFEear ?")) await SafeearNative.openAppSettings();
+      return false;
+    }
+    const permissions = await SafeearNative.requestAutomaticPermissions();
+    if (!permissions.sms || !permissions.bluetooth || !permissions.notifications) {
+      toast.error(!permissions.sms ? "Android n’a pas accordé SMS. Si l’autorisation est bloquée, SAFEear ne peut pas la contourner." : "Autorise Bluetooth et les notifications dans Android.");
+      if (window.confirm("Ouvrir les autorisations de SAFEear dans les paramètres Android ?")) await SafeearNative.openAppSettings();
+      return false;
+    }
+    const background = await SafeearNative.requestBackgroundLocationPermission();
+    if (!background.granted) {
+      toast.error("Autorise la localisation « Tout le temps » dans les paramètres Android.");
+      if (window.confirm("Ouvrir les paramètres Android de SAFEear ?")) await SafeearNative.openAppSettings();
+      return false;
+    }
+    return true;
+  };
+
   const activateAutomaticSOS = async () => {
     if (!isNative) return;
     if (!contacts.length) { toast.error("Ajoute au moins un contact de confiance."); setPage("Contacts"); return; }
@@ -194,16 +230,7 @@ export default function Index() {
     if (!window.confirm("Activer le SOS automatique ? Au seuil choisi, SAFEear enverra un SMS à tes contacts sans autre confirmation. Des frais SMS peuvent s’appliquer. Une notification permanente indiquera que le service fonctionne.")) return;
     try {
       if (listening) { await SafeearNative.stopListening(); setListening(false); }
-      const locationPermission = await SafeearNative.requestLocationPermission();
-      if (!locationPermission.granted) { toast.error("L’autorisation de localisation Android est nécessaire."); return; }
-      const permissions = await SafeearNative.requestAutomaticPermissions();
-      if (!permissions.sms || !permissions.bluetooth || !permissions.notifications) { toast.error("Les autorisations SMS, Bluetooth et notifications sont nécessaires pour le SOS automatique."); return; }
-      const background = await SafeearNative.requestBackgroundLocationPermission();
-      if (!background.granted) {
-        toast.error("Autorise la localisation « Tout le temps » dans les paramètres Android.");
-        if (window.confirm("Ouvrir les paramètres Android de SAFEear ?")) await SafeearNative.openAppSettings();
-        return;
-      }
+      if (!await requestAutomaticPermissions()) return;
       await SafeearNative.startAutomaticSOS({
         recipients: contacts.map(contact => normalizePhone(contact.phone)),
         message: message.trim(),
@@ -232,6 +259,7 @@ export default function Index() {
     try {
       await SafeearNative.startListening({ delay });
       setLastDetected(null);
+      setLastDetectedButton(null);
       setListening(true);
       toast.success("Test actif : aucun SOS ne sera envoyé.");
     } catch {
@@ -275,7 +303,7 @@ export default function Index() {
     setContacts([]);
     setName("");
     setMessage(initialMessage);
-    setButtonRules({ playPause: 3, next: 0, previous: 0, fastForward: 0, rewind: 0 });
+    setButtonRules({ playPause: 3, next: 0, previous: 0, fastForward: 0, rewind: 0, leftSource: "off", leftClicks: 3 });
     setDelay(1600);
     toast.success("Données locales effacées.");
   };
@@ -306,11 +334,11 @@ export default function Index() {
         { key: "previous", title: "Piste précédente", hint: "Touche média précédent" },
         { key: "fastForward", title: "Avance rapide", hint: "Touche média avance rapide" },
         { key: "rewind", title: "Retour rapide", hint: "Touche média retour rapide" },
-      ] as const).map(rule => <div className="safe-button-rule" key={rule.key}><span>{rule.title}<small>{rule.hint}</small></span><div className="safe-rule-stepper"><button aria-label={"Diminuer " + rule.title} disabled={automaticSOS} onClick={() => setButtonRules(value => ({ ...value, [rule.key]: Math.max(0, value[rule.key] - 1) }))}>−</button><strong>{buttonRules[rule.key] || "—"}</strong><button aria-label={"Augmenter " + rule.title} disabled={automaticSOS} onClick={() => setButtonRules(value => ({ ...value, [rule.key]: Math.min(8, value[rule.key] + 1) }))}>+</button></div></div>)}<p className="safe-note">« — » désactive cette commande. La plupart des casques transmettent un code média sans indiquer gauche ou droite. Si le casque transmet des codes distincts, SAFEear les règle séparément; Android ne permet pas de déduire l’oreille autrement.</p><label>DÉLAI ENTRE LES CLICS</label><div className="safe-delay-options">{[1000, 1600, 2500].map(value => <button key={value} className={delay === value ? "selected" : ""} disabled={automaticSOS} onClick={() => setDelay(value)}>{value === 1000 ? "1 s" : (value / 1000).toFixed(1) + " s"}</button>)}</div>{automaticSOS ? <><p className="safe-detected">SOS automatique armé · service avec notification permanente</p><button className="safe-secondary-button" onClick={() => void deactivateAutomaticSOS()}>Désactiver le SOS automatique</button></> : <button className="safe-rose-button safe-listen-button" onClick={() => void activateAutomaticSOS()}>Activer et autoriser l’envoi automatique</button>}<button className="safe-secondary-button" disabled={automaticSOS} onClick={() => listening ? void stopListening() : void startListening()}>{listening ? "Arrêter le test des touches" : "Tester les touches sans envoyer de SOS"}</button>{lastDetected !== null && <p className="safe-detected">Android a reçu {lastDetected} commande{lastDetected === 1 ? "" : "s"} pendant le test.</p>}<p className="safe-note">Le service peut continuer lorsque SAFEear est en arrière-plan et après retrait de l’écran des applis récentes tant qu’Android le laisse actif. Une notification permanente permet de l’arrêter. Android interdit son redémarrage après « Forcer l’arrêt »; les restrictions de batterie ou du fabricant peuvent aussi l’interrompre.</p></section></> : <><p className="safe-description">La détection de connexion et des touches est disponible uniquement dans l’APK Android.</p><section className="safe-card safe-info"><Bluetooth size={23}/><b>Fonctionnalité Android native</b><span>L’aperçu web ne simule ni casque connecté ni commandes média.</span></section></>}</>}
+      ] as const).map(rule => <div className="safe-button-rule" key={rule.key}><span>{rule.title}<small>{rule.hint}</small></span><div className="safe-rule-stepper"><button aria-label={"Diminuer " + rule.title} disabled={automaticSOS} onClick={() => setButtonRules(value => ({ ...value, [rule.key]: Math.max(0, value[rule.key] - 1) }))}>−</button><strong>{buttonRules[rule.key] || "—"}</strong><button aria-label={"Augmenter " + rule.title} disabled={automaticSOS} onClick={() => setButtonRules(value => ({ ...value, [rule.key]: Math.min(8, value[rule.key] + 1) }))}>+</button></div></div>)}<div className="safe-left-rule"><strong>Réglage supplémentaire · écouteur gauche</strong><small>Teste d’abord le bouton gauche, puis associe le code média qu’Android a reçu.</small><select aria-label="Commande média associée à l’écouteur gauche" value={buttonRules.leftSource} disabled={automaticSOS} onChange={event => setButtonRules(value => ({ ...value, leftSource: event.target.value as MediaButtonRules["leftSource"] }))}><option value="off">Désactivé</option><option value="playPause">Lecture / Pause</option><option value="next">Piste suivante</option><option value="previous">Piste précédente</option><option value="fastForward">Avance rapide</option><option value="rewind">Retour rapide</option></select><div className="safe-delay-options safe-left-clicks"><button className={buttonRules.leftClicks === 3 ? "selected" : ""} disabled={automaticSOS} onClick={() => setButtonRules(value => ({ ...value, leftClicks: 3 }))}>3 clics</button><button className={buttonRules.leftClicks === 4 ? "selected" : ""} disabled={automaticSOS} onClick={() => setButtonRules(value => ({ ...value, leftClicks: 4 }))}>4 clics</button></div>{lastDetectedButton && <button className="safe-secondary-button" disabled={automaticSOS} onClick={() => setButtonRules(value => ({ ...value, leftSource: lastDetectedButton }))}>Associer « {mediaButtonLabels[lastDetectedButton]} » au bouton gauche</button>}</div><p className="safe-note">« — » désactive la règle générale. Le réglage gauche associe une commande média au clic gauche; si gauche et droite envoient le même code, Android ne peut pas les différencier et les deux côtés déclencheront la même règle. Son seuil 3/4 remplace alors le seuil général de cette commande.</p><label>DÉLAI ENTRE LES CLICS</label><div className="safe-delay-options">{[1000, 1600, 2500].map(value => <button key={value} className={delay === value ? "selected" : ""} disabled={automaticSOS} onClick={() => setDelay(value)}>{value === 1000 ? "1 s" : (value / 1000).toFixed(1) + " s"}</button>)}</div>{automaticSOS ? <><p className="safe-detected">SOS automatique armé · service avec notification permanente</p><button className="safe-secondary-button" onClick={() => void deactivateAutomaticSOS()}>Désactiver le SOS automatique</button></> : <button className="safe-rose-button safe-listen-button" onClick={() => void activateAutomaticSOS()}>Activer et autoriser l’envoi automatique</button>}<button className="safe-secondary-button" disabled={automaticSOS} onClick={() => listening ? void stopListening() : void startListening()}>{listening ? "Arrêter le test des touches" : "Tester les touches sans envoyer de SOS"}</button>{lastDetected !== null && <><p className="safe-detected">Android a reçu {lastDetected} commande{lastDetected === 1 ? "" : "s"} pendant le test.</p>{lastDetectedButton && <p className="safe-note">Code reçu : {mediaButtonLabels[lastDetectedButton]}.</p>}</>}<p className="safe-note">Le service peut continuer lorsque SAFEear est en arrière-plan et après retrait de l’écran des applis récentes tant qu’Android le laisse actif. Une notification permanente permet de l’arrêter. Android interdit son redémarrage après « Forcer l’arrêt »; les restrictions de batterie ou du fabricant peuvent aussi l’interrompre.</p></section></> : <><p className="safe-description">La détection de connexion et des touches est disponible uniquement dans l’APK Android.</p><section className="safe-card safe-info"><Bluetooth size={23}/><b>Fonctionnalité Android native</b><span>L’aperçu web ne simule ni casque connecté ni commandes média.</span></section></>}</>}
 
       {page === "Profil" && <><p className="safe-kicker">TON ESPACE</p><h1>Profil</h1><p className="safe-description">Personnalise ton application.</p><section className="safe-card"><label>TON PRÉNOM</label><input value={name} onChange={event => setName(event.target.value)} placeholder="Ton prénom"/></section></>}
 
-      {page === "Réglages" && <><p className="safe-kicker">CONFIDENTIALITÉ</p><h1>Réglages</h1><p className="safe-description">Les autorisations sont demandées uniquement au moment où tu utilises la fonction.</p><section className="safe-card safe-settings"><div><MapPin size={18}/><span>Localisation<small>{position ? "Autorisée · position affichée sur l’appareil" : locationError || "À autoriser pour la carte et le SOS"}</small></span><button onClick={() => void enableLocation()}>{locationLoading ? "…" : "Autoriser"}</button></div><div><Bluetooth size={18}/><span>Écouteurs<small>{bluetoothConnected === null ? "Connexion non vérifiée" : bluetoothConnected ? "Casque connecté" : "Aucun casque connecté"}</small></span></div><div><ShieldCheck size={18}/><span>SMS<small>{automaticSOS ? "Envoi automatique activé avec permission Android" : "Envoi manuel · activation automatique dans Écouteurs"}</small></span></div><div><Users size={18}/><span>Audio<small>Aucun enregistrement ni permission microphone</small></span></div></section><button className="safe-reset" onClick={resetLocalData}>Effacer mes données locales</button><p className="safe-description">Le SOS en arrière-plan exige une notification persistante et l’autorisation de localisation « Tout le temps ». Android peut arrêter l’application après un forçage d’arrêt; le service ne peut pas contourner cette règle.</p></>}
+      {page === "Réglages" && <><p className="safe-kicker">CONFIDENTIALITÉ</p><h1>Réglages</h1><p className="safe-description">Les autorisations sont demandées uniquement au moment où tu utilises la fonction.</p><section className="safe-card safe-settings"><div><MapPin size={18}/><span>Localisation<small>{position ? "Autorisée · position affichée sur l’appareil" : locationError || "À autoriser pour la carte et le SOS"}</small></span><button onClick={() => void enableLocation()}>{locationLoading ? "…" : "Autoriser"}</button></div><div><Bluetooth size={18}/><span>Écouteurs<small>{bluetoothConnected === null ? "Connexion non vérifiée" : bluetoothConnected ? "Casque connecté" : "Aucun casque connecté"}</small></span></div><div><ShieldCheck size={18}/><span>SMS<small>{automaticSOS ? "Envoi automatique activé avec permission Android" : "Envoi manuel · activation automatique dans Écouteurs"}</small></span></div><div><Users size={18}/><span>Audio<small>Aucun enregistrement ni permission microphone</small></span></div></section>{isNative && <section className="safe-card safe-permission-guide"><p className="safe-kicker">GUIDE RAPIDE ANDROID</p><h2>Autoriser les fonctions</h2><ol><li>Appuie sur « Demander les autorisations » et accepte SMS, Appareils à proximité/Bluetooth, notifications et localisation lorsqu’Android les demande.</li><li>Pour l’arrière-plan, dans la fiche SAFEear, choisis Localisation → « Tout le temps », garde les notifications et, si proposé, choisis Batterie → « Sans restriction ».</li><li>Dans Écouteurs, teste le bouton gauche, associe le code reçu puis choisis 3 ou 4 clics avant d’activer le SOS.</li><li>Si SMS est absent, grisé ou refusé par Android, l’application ne peut pas forcer l’autorisation. Le composeur SMS manuel reste utilisable; ne désactive pas les protections Android.</li></ol><button className="safe-secondary-button" onClick={() => void requestAutomaticPermissions().then(granted => { if (granted) toast.success("Autorisations demandées et accordées."); }).catch(() => toast.error("Android n’a pas pu ouvrir la demande d’autorisation."))}>Demander les autorisations</button><button className="safe-secondary-button" onClick={() => void SafeearNative.openAppSettings().catch(() => toast.error("Impossible d’ouvrir les paramètres Android."))}>Ouvrir les paramètres Android de SAFEear</button></section>}<button className="safe-reset" onClick={resetLocalData}>Effacer mes données locales</button><p className="safe-description">Le SOS en arrière-plan exige une notification persistante et l’autorisation de localisation « Tout le temps ». Android peut arrêter l’application après un forçage d’arrêt; le service ne peut pas contourner cette règle.</p></>}
     </main>}
 
     <nav className="safe-bottom-nav">{nav.map(({ page: target, label, icon: Icon }) => <button key={target} className={page === target ? "active" : ""} onClick={() => setPage(target)}><Icon size={20}/><span>{label}</span></button>)}</nav>

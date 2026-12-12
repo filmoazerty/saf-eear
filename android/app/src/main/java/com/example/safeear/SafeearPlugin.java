@@ -54,6 +54,7 @@ import java.util.List;
 public class SafeearPlugin extends Plugin {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private int clickCount = 0;
+    private int clickButton = 0;
     private long clickDelayMs = 1600L;
     private MediaSession mediaSession;
     private LocationManager locationManager;
@@ -63,8 +64,10 @@ public class SafeearPlugin extends Plugin {
         if (clickCount > 0) {
             JSObject payload = new JSObject();
             payload.put("count", clickCount);
+            payload.put("button", mediaButtonName(clickButton));
             notifyListeners("headsetClicks", payload);
             clickCount = 0;
+            clickButton = 0;
         }
     };
 
@@ -382,7 +385,13 @@ public class SafeearPlugin extends Plugin {
                     }
                     if (event == null || event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() != 0) return false;
                     int key = event.getKeyCode();
-                    if (key != KeyEvent.KEYCODE_HEADSETHOOK && key != KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE && key != KeyEvent.KEYCODE_MEDIA_PLAY && key != KeyEvent.KEYCODE_MEDIA_PAUSE && key != KeyEvent.KEYCODE_MEDIA_NEXT && key != KeyEvent.KEYCODE_MEDIA_PREVIOUS) return false;
+                    int button = mediaButtonType(key);
+                    if (button == 0) return false;
+                    if (clickButton != button) {
+                        handler.removeCallbacks(flushClicks);
+                        clickCount = 0;
+                        clickButton = button;
+                    }
                     clickCount++;
                     handler.removeCallbacks(flushClicks);
                     handler.postDelayed(flushClicks, clickDelayMs);
@@ -392,7 +401,7 @@ public class SafeearPlugin extends Plugin {
             mediaSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
             mediaSession.setPlaybackState(new PlaybackState.Builder()
                 .setState(PlaybackState.STATE_PLAYING, 0, 1f)
-                .setActions(PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
+                .setActions(PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_FAST_FORWARD | PlaybackState.ACTION_REWIND)
                 .build());
         }
         mediaSession.setActive(true);
@@ -412,6 +421,24 @@ public class SafeearPlugin extends Plugin {
         stopLocationUpdatesInternal();
         stopListeningInternal();
         super.handleOnDestroy();
+    }
+
+    private int mediaButtonType(int key) {
+        if (key == KeyEvent.KEYCODE_HEADSETHOOK || key == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || key == KeyEvent.KEYCODE_MEDIA_PLAY || key == KeyEvent.KEYCODE_MEDIA_PAUSE) return 1;
+        if (key == KeyEvent.KEYCODE_MEDIA_NEXT) return 2;
+        if (key == KeyEvent.KEYCODE_MEDIA_PREVIOUS) return 3;
+        if (key == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) return 4;
+        if (key == KeyEvent.KEYCODE_MEDIA_REWIND) return 5;
+        return 0;
+    }
+
+    private String mediaButtonName(int button) {
+        if (button == 1) return "playPause";
+        if (button == 2) return "next";
+        if (button == 3) return "previous";
+        if (button == 4) return "fastForward";
+        if (button == 5) return "rewind";
+        return "playPause";
     }
 
     private boolean hasLocationPermission() {
@@ -449,6 +476,7 @@ public class SafeearPlugin extends Plugin {
     private void stopListeningInternal() {
         handler.removeCallbacks(flushClicks);
         clickCount = 0;
+        clickButton = 0;
         if (mediaSession != null) {
             mediaSession.setActive(false);
             mediaSession.release();

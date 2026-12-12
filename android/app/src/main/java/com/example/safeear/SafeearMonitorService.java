@@ -59,6 +59,8 @@ public class SafeearMonitorService extends Service {
     private String[] recipients = new String[0];
     private String message = "J’ai besoin d’aide.";
     private long clickDelayMs = 1600L;
+    private String leftSource = "off";
+    private int leftClicks = 3;
     private long lastSmsAt;
     private boolean receiverRegistered;
 
@@ -177,7 +179,7 @@ public class SafeearMonitorService extends Service {
                 if (event == null || event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() != 0 || !isHeadsetConnected()) return false;
                 int button = buttonForKey(event.getKeyCode());
                 if (button == 0) return false;
-                int threshold = rules.containsKey(button) ? rules.get(button) : 0;
+                int threshold = leftSource.equals(buttonName(button)) ? leftClicks : rules.containsKey(button) ? rules.get(button) : 0;
                 if (threshold <= 0) return false;
                 int count = clickCounts.containsKey(button) ? clickCounts.get(button) + 1 : 1;
                 clickCounts.put(button, count);
@@ -210,6 +212,15 @@ public class SafeearMonitorService extends Service {
         return 0;
     }
 
+    private String buttonName(int button) {
+        if (button == 1) return "playPause";
+        if (button == 2) return "next";
+        if (button == 3) return "previous";
+        if (button == 4) return "fastForward";
+        if (button == 5) return "rewind";
+        return "off";
+    }
+
     private void loadRules(String raw) {
         rules.clear();
         try {
@@ -219,6 +230,9 @@ public class SafeearMonitorService extends Service {
             rules.put(3, value.optInt("previous", 0));
             rules.put(4, value.optInt("fastForward", 0));
             rules.put(5, value.optInt("rewind", 0));
+            String source = value.optString("leftSource", "off");
+            leftSource = source.equals("playPause") || source.equals("next") || source.equals("previous") || source.equals("fastForward") || source.equals("rewind") ? source : "off";
+            leftClicks = Math.max(3, Math.min(4, value.optInt("leftClicks", 3)));
         } catch (JSONException ignored) {
             rules.put(1, 3);
         }

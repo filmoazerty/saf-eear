@@ -13,9 +13,11 @@ type PermissionResult = {
 
 type HeadsetEvent = {
   count: number;
+  button: MediaKey;
 };
 
-export type MediaButtonRules = { playPause: number; next: number; previous: number; fastForward: number; rewind: number };
+export type MediaKey = "playPause" | "next" | "previous" | "fastForward" | "rewind";
+export type MediaButtonRules = { playPause: number; next: number; previous: number; fastForward: number; rewind: number; leftSource: MediaKey | "off"; leftClicks: number };
 
 type BluetoothResult = { available: boolean; connected: boolean };
 
