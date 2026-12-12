@@ -1,16 +1,17 @@
 # SAFEear
 
-SAFEear est une application React/Vite emballée avec Capacitor pour l’APK Android. L’aperçu web sert uniquement à l’interface et ne peut pas recevoir les touches physiques d’un casque.
+SAFEear est une application React/Vite emballée avec Capacitor pour l’APK Android. L’aperçu web ne simule ni casque Bluetooth connecté ni touches média.
 
-## Android natif
+## Protection Android
 
-- `capacitor.config.ts` configure l’application Capacitor et charge le bundle web depuis `dist`.
-- `android/app/src/main/java/com/example/safeear/SafeearPlugin.java` relie l’interface aux permissions de localisation Android, au composeur SMS et aux touches média transmises par une `MediaSession`.
-- Les permissions de localisation sont demandées au moment où l’utilisateur active la fonction. SAFEear ne demande pas de localisation en arrière-plan et ne peut pas accorder une permission sans l’accord Android de la personne.
-- Le SOS prépare un message et ouvre l’application SMS. La personne vérifie les destinataires et confirme elle-même l’envoi.
+- `SafeearPlugin.java` demande les autorisations Android au moment de l’activation et démarre/arrête le service natif.
+- `SafeearMonitorService.java` garde une session média et une notification persistante pendant que le SOS automatique est armé. Il surveille les profils casque Bluetooth (A2DP, Headset et LE Audio lorsqu’ils sont disponibles), les commandes média Play/Pause, Suivant et Précédent, et la dernière position connue.
+- Après confirmation explicite dans l’application et accord de `SEND_SMS`, le seuil configuré déclenche l’envoi automatique d’un SMS à chaque contact enregistré, sans confirmation à chaque envoi. Un délai de sécurité d’une minute limite les répétitions. La livraison dépend de la SIM, de l’opérateur et du réseau; SAFEear ne peut pas garantir la réception.
+- Une notification persistante propose de désactiver le service. Android peut continuer le service quand l’application est en arrière-plan ou retirée des applications récentes, mais **Forcer l’arrêt** depuis les paramètres arrête le service et empêche son redémarrage jusqu’à la prochaine ouverture manuelle. Les restrictions d’énergie du fabricant peuvent également l’interrompre. Le démarrage après redémarrage du téléphone est tenté par un récepteur Android, mais le système peut le bloquer.
+- La localisation « Tout le temps » est demandée pour l’usage en arrière-plan. Sans position récente, le SMS indique que la position est indisponible.
 
-Le module écoute uniquement les touches média effectivement transmises à une `MediaSession`. La session active peut intercepter les commandes normales de lecture ; il faut tester la coexistence avec le lecteur audio utilisé. La réception dépend du casque, de la session multimédia active et de l’état du processus. Aucun balayage Bluetooth, détection de connexion/déconnexion, enregistrement audio ou envoi SMS caché n’est implémenté.
+Les écouteurs standards transmettent souvent une touche média commune, sans information sur l’oreille gauche ou droite. SAFEear distingue les codes Play/Pause, Suivant et Précédent lorsqu’ils sont réellement émis par le casque; il ne peut pas attribuer une touche à une oreille si Android ne fournit pas cette information. La session média active peut intercepter les commandes normales du lecteur.
 
-Le dossier `app/` contient aussi une version Expo distincte ; l’APK Capacitor utilise l’interface Vite de `src/`.
+L’envoi direct SMS et l’autorisation `SEND_SMS` sont prévus pour un APK installé manuellement. Google Play limite fortement cette permission. Le SMS manuel reste disponible via le composeur Android.
 
-Les contacts et réglages SAFEear sont conservés localement. La sauvegarde Android est désactivée pour éviter leur copie automatique.
+Le dossier `app/` contient aussi une version Expo distincte; l’APK Capacitor utilise l’interface Vite de `src/`.

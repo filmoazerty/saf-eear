@@ -15,9 +15,20 @@ type HeadsetEvent = {
   count: number;
 };
 
+export type MediaButtonRules = { playPause: number; next: number; previous: number; fastForward: number; rewind: number };
+
+type BluetoothResult = { available: boolean; connected: boolean };
+
 export interface SafeearNativePlugin {
   checkLocationPermission(): Promise<PermissionResult>;
   requestLocationPermission(): Promise<PermissionResult>;
+  requestAutomaticPermissions(): Promise<{ sms: boolean; bluetooth: boolean; notifications: boolean }>;
+  requestBluetoothPermission(): Promise<{ granted: boolean }>;
+  requestBackgroundLocationPermission(): Promise<{ granted: boolean }>;
+  checkBluetoothConnection(): Promise<BluetoothResult>;
+  checkAutomaticSOSStatus(): Promise<{ armed: boolean }>;
+  startAutomaticSOS(options: { recipients: string[]; message: string; delay: number; rules: MediaButtonRules }): Promise<{ armed: boolean }>;
+  stopAutomaticSOS(): Promise<void>;
   openAppSettings(): Promise<void>;
   startLocationUpdates(): Promise<void>;
   stopLocationUpdates(): Promise<void>;

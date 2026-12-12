@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Capacitor, type PluginListenerHandle } from "@capacitor/core";
 import { Bluetooth, Check, ChevronLeft, Crosshair, Headphones, MapPin, Minus, Plus, Settings, Shield, ShieldCheck, Siren, Trash2, UserRound, Users, X } from "lucide-react";
 import { toast } from "sonner";
-import { isValidPhone, normalizePhone, parseClickDelay, parseClickTarget, parseContacts } from "../../app/safety";
-import { SafeearNative, type LocationFix } from "../native/SafeearNative";
+import { isValidPhone, normalizePhone, parseClickDelay, parseContacts } from "../../app/safety";
+import { SafeearNative, type LocationFix, type MediaButtonRules } from "../native/SafeearNative";
 import "../SafeearMap.css";
 
 type Contact = { id: string; name: string; phone: string };
@@ -30,11 +30,12 @@ export default function Index() {
   const [contactModal, setContactModal] = useState(false);
   const [contactName, setContactName] = useState("");
   const [contactPhone, setContactPhone] = useState("");
-  const [clickTarget, setClickTarget] = useState(() => parseClickTarget(String(load("clickTarget", 3))));
+  const [buttonRules, setButtonRules] = useState<MediaButtonRules>(() => load("buttonRules", { playPause: 3, next: 0, previous: 0, fastForward: 0, rewind: 0 }));
   const [delay, setDelay] = useState(() => parseClickDelay(String(load("delay", 1600))));
   const [listening, setListening] = useState(false);
-  const [testMode, setTestMode] = useState(false);
   const [lastDetected, setLastDetected] = useState<number | null>(null);
+  const [automaticSOS, setAutomaticSOS] = useState(false);
+  const [bluetoothConnected, setBluetoothConnected] = useState<boolean | null>(null);
   const nativeLocationHandle = useRef<PluginListenerHandle | null>(null);
   const sosPending = useRef(false);
   const isNative = Capacitor.isNativePlatform();
@@ -52,7 +53,7 @@ export default function Index() {
   useEffect(() => { save("contacts", JSON.stringify(contacts)); }, [contacts]);
   useEffect(() => { save("name", JSON.stringify(name)); }, [name]);
   useEffect(() => { save("message", JSON.stringify(message)); }, [message]);
-  useEffect(() => { save("clickTarget", JSON.stringify(clickTarget)); }, [clickTarget]);
+  useEffect(() => { save("buttonRules", JSON.stringify(buttonRules)); }, [buttonRules]);
   useEffect(() => { save("delay", JSON.stringify(delay)); }, [delay]);
 
   useEffect(() => {
@@ -149,7 +150,6 @@ export default function Index() {
     if (isNative) {
       void SafeearNative.stopListening();
       setListening(false);
-      setTestMode(false);
     }
     if (!position) { toast.error("La position n’est pas disponible. Active la localisation avant le SOS."); return; }
     const body = `${message} https://maps.google.com/?q=${position.lat},${position.lon}`;
@@ -159,35 +159,97 @@ export default function Index() {
   useEffect(() => {
     if (!isNative) return;
     let handle: PluginListenerHandle | null = null;
-    SafeearNative.addListener("headsetClicks", ({ count }) => {
-      setLastDetected(count);
-      if (!testMode && count === clickTarget && !sosPending.current) triggerSOS();
-    }).then(listener => { handle = listener; });
+    SafeearNative.addListener("headsetClicks", ({ count }) => setLastDetected(count)).then(listener => { handle = listener; });
     return () => { handle?.remove(); };
-  }, [isNative, testMode, clickTarget, contacts, message, position]);
+  }, [isNative]);
 
-  const startListening = async (testing: boolean) => {
-    if (!isNative) { toast.error("Le déclencheur des écouteurs est disponible dans l’APK Android, pas dans l’aperçu web."); return; }
-    if (!testing && !contacts.length) { toast.error("Ajoute un contact avant d’activer le déclencheur SOS."); setPage("Contacts"); return; }
+  useEffect(() => {
+    if (!isNative) return;
+    const refreshNativeStatus = () => {
+      SafeearNative.checkAutomaticSOSStatus().then(result => setAutomaticSOS(result.armed)).catch(() => {});
+      SafeearNative.checkBluetoothConnection().then(result => setBluetoothConnected(result.connected)).catch(() => setBluetoothConnected(null));
+    };
+    const onResume = () => { if (document.visibilityState === "visible") refreshNativeStatus(); };
+    refreshNativeStatus();
+    document.addEventListener("visibilitychange", onResume);
+    return () => document.removeEventListener("visibilitychange", onResume);
+  }, [isNative]);
+
+  const refreshBluetooth = async () => {
+    try {
+      const permission = await SafeearNative.requestBluetoothPermission();
+      if (!permission.granted) { toast.error("Autorise Bluetooth dans Android pour détecter les écouteurs."); return; }
+      const result = await SafeearNative.checkBluetoothConnection();
+      setBluetoothConnected(result.connected);
+      toast[result.connected ? "success" : "info"](result.connected ? "Casque Bluetooth connecté." : "Aucun casque Bluetooth connecté détecté.");
+    } catch {
+      toast.error("Impossible de vérifier la connexion Bluetooth.");
+    }
+  };
+
+  const activateAutomaticSOS = async () => {
+    if (!isNative) return;
+    if (!contacts.length) { toast.error("Ajoute au moins un contact de confiance."); setPage("Contacts"); return; }
+    if (!message.trim()) { toast.error("Saisis ton message SOS avant de continuer."); return; }
+    if (!window.confirm("Activer le SOS automatique ? Au seuil choisi, SAFEear enverra un SMS à tes contacts sans autre confirmation. Des frais SMS peuvent s’appliquer. Une notification permanente indiquera que le service fonctionne.")) return;
+    try {
+      if (listening) { await SafeearNative.stopListening(); setListening(false); }
+      const locationPermission = await SafeearNative.requestLocationPermission();
+      if (!locationPermission.granted) { toast.error("L’autorisation de localisation Android est nécessaire."); return; }
+      const permissions = await SafeearNative.requestAutomaticPermissions();
+      if (!permissions.sms || !permissions.bluetooth || !permissions.notifications) { toast.error("Les autorisations SMS, Bluetooth et notifications sont nécessaires pour le SOS automatique."); return; }
+      const background = await SafeearNative.requestBackgroundLocationPermission();
+      if (!background.granted) {
+        toast.error("Autorise la localisation « Tout le temps » dans les paramètres Android.");
+        if (window.confirm("Ouvrir les paramètres Android de SAFEear ?")) await SafeearNative.openAppSettings();
+        return;
+      }
+      await SafeearNative.startAutomaticSOS({
+        recipients: contacts.map(contact => normalizePhone(contact.phone)),
+        message: message.trim(),
+        delay,
+        rules: buttonRules,
+      });
+      setAutomaticSOS(true);
+      const device = await SafeearNative.checkBluetoothConnection();
+      setBluetoothConnected(device.connected);
+      toast.success("SOS automatique activé. La notification SAFEear reste visible tant que le service Android tourne.");
+    } catch {
+      toast.error("Android n’a pas pu activer le SOS automatique. Vérifie les autorisations et réessaie.");
+    }
+  };
+
+  const deactivateAutomaticSOS = async () => {
+    try {
+      await SafeearNative.stopAutomaticSOS();
+      setAutomaticSOS(false);
+      toast.success("SOS automatique désactivé.");
+    } catch { toast.error("Impossible d’arrêter le service Android."); }
+  };
+
+  const startListening = async () => {
+    if (!isNative || automaticSOS) return;
     try {
       await SafeearNative.startListening({ delay });
       setLastDetected(null);
-      setTestMode(testing);
       setListening(true);
-      toast.success(testing ? "Test actif : aucun SOS ne sera préparé." : "Déclencheur SOS activé.");
+      toast.success("Test actif : aucun SOS ne sera envoyé.");
     } catch {
-      toast.error("Android n’a pas pu démarrer l’écoute des touches média.");
+      toast.error("Android n’a pas pu démarrer le test des touches média.");
     }
   };
 
   const stopListening = async () => {
     try { await SafeearNative.stopListening(); } catch { toast.error("Impossible d’arrêter le déclencheur Android."); }
     setListening(false);
-    setTestMode(false);
   };
 
-  const addContact = () => {
+  const addContact = async () => {
     if (!contactName.trim() || !isValidPhone(contactPhone)) { toast.error("Saisis un nom et un numéro valide."); return; }
+    if (automaticSOS) {
+      try { await SafeearNative.stopAutomaticSOS(); setAutomaticSOS(false); }
+      catch { toast.error("Désactive d’abord le service SOS Android."); return; }
+    }
     setContacts(items => [...items, { id: crypto.randomUUID(), name: contactName.trim(), phone: contactPhone.trim() }]);
     setContactName("");
     setContactPhone("");
@@ -195,16 +257,25 @@ export default function Index() {
     toast.success("Contact enregistré sur cet appareil.");
   };
 
-  const deleteContact = (contact: Contact) => {
-    if (confirm(`Supprimer ${contact.name} ?`)) setContacts(items => items.filter(item => item.id !== contact.id));
+  const deleteContact = async (contact: Contact) => {
+    if (!confirm("Supprimer ce contact ?")) return;
+    if (automaticSOS) {
+      try { await SafeearNative.stopAutomaticSOS(); setAutomaticSOS(false); }
+      catch { toast.error("Désactive d’abord le service SOS Android."); return; }
+    }
+    setContacts(items => items.filter(item => item.id !== contact.id));
   };
 
-  const resetLocalData = () => {
+  const resetLocalData = async () => {
     if (!confirm("Effacer les contacts, le prénom et le message SAFEear enregistrés sur cet appareil ?")) return;
+    if (automaticSOS) {
+      try { await SafeearNative.stopAutomaticSOS(); setAutomaticSOS(false); }
+      catch { toast.error("Impossible d’arrêter le service Android."); return; }
+    }
     setContacts([]);
     setName("");
     setMessage(initialMessage);
-    setClickTarget(3);
+    setButtonRules({ playPause: 3, next: 0, previous: 0, fastForward: 0, rewind: 0 });
     setDelay(1600);
     toast.success("Données locales effacées.");
   };
@@ -225,15 +296,21 @@ export default function Index() {
 
     {page !== "Carte" && <main className="safe-page">
       <button className="safe-back" onClick={() => setPage("Carte")}><ChevronLeft size={18}/> Carte</button>
-      {page === "SOS" && <><p className="safe-kicker">À PORTÉE DE MAIN</p><h1>Un SOS simple.</h1><p className="safe-description">Prépare un message avec ta position actuelle. L’application SMS s’ouvre pour que tu vérifies puis confirmes l’envoi.</p><button className="safe-rose-button safe-main-sos" onClick={triggerSOS}><Siren size={17}/> Préparer le SOS pour mes contacts</button><section className="safe-card"><label>TON MESSAGE</label><textarea value={message} onChange={event => setMessage(event.target.value)} placeholder="Écris ton message"/><div className="safe-location-line"><MapPin size={18}/><span>Position pour ce SOS<small>{position ? `${position.lat.toFixed(4)}, ${position.lon.toFixed(4)}` : locationError || "Active la localisation pour ajouter les coordonnées"}</small></span><i className={position ? "is-live" : ""}/></div>{contacts.length ? contacts.map(contact => <div key={contact.id} className="safe-recipient"><span className="safe-initial">{contact.name[0]?.toUpperCase()}</span><span>{contact.name}<small>{contact.phone}</small></span><button disabled={!position || sosPending.current} onClick={() => sms(contact)}>Ouvrir SMS</button></div>) : <div className="safe-empty-inline">Ajoute d’abord un contact de confiance.</div>}</section></>}
+      {page === "SOS" && <><p className="safe-kicker">À PORTÉE DE MAIN</p><h1>Un SOS simple.</h1><p className="safe-description">Prépare un message avec ta position actuelle. L’application SMS s’ouvre pour que tu vérifies puis confirmes l’envoi.</p><button className="safe-rose-button safe-main-sos" onClick={triggerSOS}><Siren size={17}/> Préparer le SOS pour mes contacts</button><section className="safe-card"><label>TON MESSAGE</label><textarea value={message} onChange={event => setMessage(event.target.value)} disabled={automaticSOS} placeholder="Écris ton message"/><div className="safe-location-line"><MapPin size={18}/><span>Position pour ce SOS<small>{position ? `${position.lat.toFixed(4)}, ${position.lon.toFixed(4)}` : locationError || "Active la localisation pour ajouter les coordonnées"}</small></span><i className={position ? "is-live" : ""}/></div>{contacts.length ? contacts.map(contact => <div key={contact.id} className="safe-recipient"><span className="safe-initial">{contact.name[0]?.toUpperCase()}</span><span>{contact.name}<small>{contact.phone}</small></span><button disabled={!position || sosPending.current} onClick={() => sms(contact)}>Ouvrir SMS</button></div>) : <div className="safe-empty-inline">Ajoute d’abord un contact de confiance.</div>}</section></>}
 
       {page === "Contacts" && <><p className="safe-kicker">TON CERCLE DE CONFIANCE</p><h1>Contacts</h1><p className="safe-description">Les numéros restent enregistrés sur cet appareil.</p><button className="safe-rose-button safe-add" onClick={() => setContactModal(true)}><Plus size={18}/> Ajouter un contact</button>{contacts.length ? contacts.map(contact => <div key={contact.id} className="safe-contact"><span className="safe-initial">{contact.name[0]?.toUpperCase()}</span><span>{contact.name}<small>{contact.phone}</small></span><button aria-label={`Supprimer ${contact.name}`} onClick={() => deleteContact(contact)}><Trash2 size={17}/></button></div>) : <div className="safe-empty-inline">Aucun contact pour le moment.</div>}</>}
 
-      {page === "Écouteurs" && <><p className="safe-kicker">DÉCLENCHEUR ANDROID</p><h1>Écouteurs</h1>{isNative ? <><p className="safe-description">Teste les touches média réellement reçues par Android. La disponibilité dépend du casque et du lecteur actif.</p><section className="safe-card"><label>NOMBRE DE CLICS POUR LE SOS</label><div className="safe-stepper"><button aria-label="Diminuer les clics" disabled={listening} onClick={() => setClickTarget(value => Math.max(1, value - 1))}><Minus size={18}/></button><strong>{clickTarget}<small>clics</small></strong><button aria-label="Augmenter les clics" disabled={listening} onClick={() => setClickTarget(value => Math.min(8, value + 1))}><Plus size={18}/></button></div><label>DÉLAI ENTRE LES CLICS</label><div className="safe-delay-options">{[1000, 1600, 2500].map(value => <button key={value} className={delay === value ? "selected" : ""} disabled={listening} onClick={() => setDelay(value)}>{value === 1000 ? "1 s" : `${(value / 1000).toFixed(1)} s`}</button>)}</div>{lastDetected !== null && <p className="safe-detected">Android a reçu {lastDetected} clic{lastDetected === 1 ? "" : "s"}.</p>}<button className="safe-secondary-button" onClick={() => listening && testMode ? void stopListening() : void startListening(true)}>{listening && testMode ? "Arrêter le test" : "Tester sans préparer de SOS"}</button><button className={`safe-rose-button safe-listen-button ${listening && !testMode ? "listening" : ""}`} onClick={() => listening && !testMode ? void stopListening() : void startListening(false)} disabled={listening && testMode}>{listening && !testMode ? "Désactiver le déclencheur" : "Activer le déclencheur SOS"}</button><p className="safe-note">Après le nombre de clics choisi, SAFEear demande confirmation puis ouvre le composeur SMS. La session média peut intercepter les commandes de lecture et ne garantit pas la réception lorsque l’application est fermée.</p></section></> : <><p className="safe-description">Le navigateur ne peut pas recevoir les touches des écouteurs. Ouvre l’APK Android installé pour utiliser le déclencheur natif.</p><section className="safe-card safe-info"><Bluetooth size={23}/><b>Fonctionnalité Android native</b><span>Les touches média ne sont jamais simulées dans l’aperçu web.</span></section></>}</>}
+      {page === "Écouteurs" && <><p className="safe-kicker">DÉTECTION BLUETOOTH ANDROID</p><h1>Écouteurs</h1>{isNative ? <><p className="safe-description">SAFEear détecte la connexion du casque et les commandes média réellement émises par ses boutons.</p><section className="safe-card"><div className="safe-bt-status"><Bluetooth size={19}/><span>{bluetoothConnected === null ? "Connexion non vérifiée" : bluetoothConnected ? "Casque Bluetooth connecté" : "Aucun casque connecté"}</span><button onClick={() => void refreshBluetooth()}>Vérifier</button></div><label>SEUIL SOS PAR COMMANDE REÇUE</label>{([
+        { key: "playPause", title: "Lecture / Pause", hint: "Touche centrale ou play/pause" },
+        { key: "next", title: "Piste suivante", hint: "Touche média suivant" },
+        { key: "previous", title: "Piste précédente", hint: "Touche média précédent" },
+        { key: "fastForward", title: "Avance rapide", hint: "Touche média avance rapide" },
+        { key: "rewind", title: "Retour rapide", hint: "Touche média retour rapide" },
+      ] as const).map(rule => <div className="safe-button-rule" key={rule.key}><span>{rule.title}<small>{rule.hint}</small></span><div className="safe-rule-stepper"><button aria-label={"Diminuer " + rule.title} disabled={automaticSOS} onClick={() => setButtonRules(value => ({ ...value, [rule.key]: Math.max(0, value[rule.key] - 1) }))}>−</button><strong>{buttonRules[rule.key] || "—"}</strong><button aria-label={"Augmenter " + rule.title} disabled={automaticSOS} onClick={() => setButtonRules(value => ({ ...value, [rule.key]: Math.min(8, value[rule.key] + 1) }))}>+</button></div></div>)}<p className="safe-note">« — » désactive cette commande. La plupart des casques transmettent un code média sans indiquer gauche ou droite. Si le casque transmet des codes distincts, SAFEear les règle séparément; Android ne permet pas de déduire l’oreille autrement.</p><label>DÉLAI ENTRE LES CLICS</label><div className="safe-delay-options">{[1000, 1600, 2500].map(value => <button key={value} className={delay === value ? "selected" : ""} disabled={automaticSOS} onClick={() => setDelay(value)}>{value === 1000 ? "1 s" : (value / 1000).toFixed(1) + " s"}</button>)}</div>{automaticSOS ? <><p className="safe-detected">SOS automatique armé · service avec notification permanente</p><button className="safe-secondary-button" onClick={() => void deactivateAutomaticSOS()}>Désactiver le SOS automatique</button></> : <button className="safe-rose-button safe-listen-button" onClick={() => void activateAutomaticSOS()}>Activer et autoriser l’envoi automatique</button>}<button className="safe-secondary-button" disabled={automaticSOS} onClick={() => listening ? void stopListening() : void startListening()}>{listening ? "Arrêter le test des touches" : "Tester les touches sans envoyer de SOS"}</button>{lastDetected !== null && <p className="safe-detected">Android a reçu {lastDetected} commande{lastDetected === 1 ? "" : "s"} pendant le test.</p>}<p className="safe-note">Le service peut continuer lorsque SAFEear est en arrière-plan et après retrait de l’écran des applis récentes tant qu’Android le laisse actif. Une notification permanente permet de l’arrêter. Android interdit son redémarrage après « Forcer l’arrêt »; les restrictions de batterie ou du fabricant peuvent aussi l’interrompre.</p></section></> : <><p className="safe-description">La détection de connexion et des touches est disponible uniquement dans l’APK Android.</p><section className="safe-card safe-info"><Bluetooth size={23}/><b>Fonctionnalité Android native</b><span>L’aperçu web ne simule ni casque connecté ni commandes média.</span></section></>}</>}
 
       {page === "Profil" && <><p className="safe-kicker">TON ESPACE</p><h1>Profil</h1><p className="safe-description">Personnalise ton application.</p><section className="safe-card"><label>TON PRÉNOM</label><input value={name} onChange={event => setName(event.target.value)} placeholder="Ton prénom"/></section></>}
 
-      {page === "Réglages" && <><p className="safe-kicker">CONFIDENTIALITÉ</p><h1>Réglages</h1><p className="safe-description">Les autorisations sont demandées uniquement au moment où tu utilises la fonction.</p><section className="safe-card safe-settings"><div><MapPin size={18}/><span>Localisation<small>{position ? "Autorisée · position affichée sur l’appareil" : locationError || "À autoriser pour la carte et le SOS"}</small></span><button onClick={() => void enableLocation()}>{locationLoading ? "…" : "Autoriser"}</button></div><div><Bluetooth size={18}/><span>Écouteurs<small>{isNative ? "Touches média Android, sans balayage Bluetooth" : "Disponible dans l’APK Android"}</small></span></div><div><ShieldCheck size={18}/><span>SMS<small>Ouverture du composeur, confirmation manuelle avant envoi</small></span></div><div><Users size={18}/><span>Audio<small>Aucun enregistrement ni permission microphone</small></span></div></section><button className="safe-reset" onClick={resetLocalData}>Effacer mes données locales</button><p className="safe-description">La localisation fonctionne au premier plan. SAFEear ne demande pas l’autorisation permanente en arrière-plan.</p></>}
+      {page === "Réglages" && <><p className="safe-kicker">CONFIDENTIALITÉ</p><h1>Réglages</h1><p className="safe-description">Les autorisations sont demandées uniquement au moment où tu utilises la fonction.</p><section className="safe-card safe-settings"><div><MapPin size={18}/><span>Localisation<small>{position ? "Autorisée · position affichée sur l’appareil" : locationError || "À autoriser pour la carte et le SOS"}</small></span><button onClick={() => void enableLocation()}>{locationLoading ? "…" : "Autoriser"}</button></div><div><Bluetooth size={18}/><span>Écouteurs<small>{bluetoothConnected === null ? "Connexion non vérifiée" : bluetoothConnected ? "Casque connecté" : "Aucun casque connecté"}</small></span></div><div><ShieldCheck size={18}/><span>SMS<small>{automaticSOS ? "Envoi automatique activé avec permission Android" : "Envoi manuel · activation automatique dans Écouteurs"}</small></span></div><div><Users size={18}/><span>Audio<small>Aucun enregistrement ni permission microphone</small></span></div></section><button className="safe-reset" onClick={resetLocalData}>Effacer mes données locales</button><p className="safe-description">Le SOS en arrière-plan exige une notification persistante et l’autorisation de localisation « Tout le temps ». Android peut arrêter l’application après un forçage d’arrêt; le service ne peut pas contourner cette règle.</p></>}
     </main>}
 
     <nav className="safe-bottom-nav">{nav.map(({ page: target, label, icon: Icon }) => <button key={target} className={page === target ? "active" : ""} onClick={() => setPage(target)}><Icon size={20}/><span>{label}</span></button>)}</nav>

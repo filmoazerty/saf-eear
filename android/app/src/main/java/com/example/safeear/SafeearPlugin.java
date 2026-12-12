@@ -1,9 +1,14 @@
 package com.example.safeear;
 
 import android.Manifest;
+import android.app.ActivityManager;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -22,6 +27,7 @@ import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
@@ -38,7 +44,11 @@ import java.util.List;
         @Permission(
             alias = "location",
             strings = {Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION}
-        )
+        ),
+        @Permission(alias = "sms", strings = {Manifest.permission.SEND_SMS}),
+        @Permission(alias = "bluetoothConnect", strings = {Manifest.permission.BLUETOOTH_CONNECT}),
+        @Permission(alias = "notifications", strings = {Manifest.permission.POST_NOTIFICATIONS}),
+        @Permission(alias = "backgroundLocation", strings = {Manifest.permission.ACCESS_BACKGROUND_LOCATION})
     }
 )
 public class SafeearPlugin extends Plugin {
@@ -78,6 +88,180 @@ public class SafeearPlugin extends Plugin {
     @PermissionCallback
     private void locationPermissionCallback(PluginCall call) {
         checkLocationPermission(call);
+    }
+
+    @PluginMethod
+    public void requestAutomaticPermissions(PluginCall call) {
+        if (getPermissionState("sms") != PermissionState.GRANTED) {
+            requestPermissionForAlias("sms", call, "smsPermissionCallback");
+            return;
+        }
+        requestBluetoothConnectPermission(call);
+    }
+
+    @PermissionCallback
+    private void smsPermissionCallback(PluginCall call) {
+        requestBluetoothConnectPermission(call);
+    }
+
+    @PermissionCallback
+    private void bluetoothPermissionCallback(PluginCall call) {
+        requestNotificationPermission(call);
+    }
+
+    @PermissionCallback
+    private void notificationsPermissionCallback(PluginCall call) {
+        resolveAutomaticPermissions(call);
+    }
+
+    @PluginMethod
+    public void requestBackgroundLocationPermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT < 29 || hasBackgroundLocationPermission()) {
+            JSObject result = new JSObject();
+            result.put("granted", true);
+            call.resolve(result);
+            return;
+        }
+        requestPermissionForAlias("backgroundLocation", call, "backgroundLocationPermissionCallback");
+    }
+
+    @PermissionCallback
+    private void backgroundLocationPermissionCallback(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("granted", hasBackgroundLocationPermission());
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void requestBluetoothPermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT >= 31 && getPermissionState("bluetoothConnect") != PermissionState.GRANTED) {
+            requestPermissionForAlias("bluetoothConnect", call, "bluetoothOnlyPermissionCallback");
+            return;
+        }
+        JSObject result = new JSObject();
+        result.put("granted", true);
+        call.resolve(result);
+    }
+
+    @PermissionCallback
+    private void bluetoothOnlyPermissionCallback(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("granted", Build.VERSION.SDK_INT < 31 || ContextCompat.checkSelfPermission(getContext(), Manifest.permission.BLUETOOTH_CONNECT) == android.content.pm.PackageManager.PERMISSION_GRANTED);
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void checkBluetoothConnection(PluginCall call) {
+        if (Build.VERSION.SDK_INT >= 31 && ContextCompat.checkSelfPermission(getContext(), Manifest.permission.BLUETOOTH_CONNECT) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            call.reject("Autorise Bluetooth pour détecter les écouteurs connectés.");
+            return;
+        }
+        BluetoothManager manager = (BluetoothManager) getContext().getSystemService(Context.BLUETOOTH_SERVICE);
+        BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
+        boolean connected = adapter != null && (adapter.getProfileConnectionState(BluetoothProfile.HEADSET) == BluetoothProfile.STATE_CONNECTED || adapter.getProfileConnectionState(BluetoothProfile.A2DP) == BluetoothProfile.STATE_CONNECTED);
+        JSObject result = new JSObject();
+        result.put("available", adapter != null);
+        result.put("connected", connected);
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void checkAutomaticSOSStatus(PluginCall call) {
+        boolean enabled = getContext().getSharedPreferences(SafeearMonitorService.PREFS, Context.MODE_PRIVATE).getBoolean("armed", false);
+        ActivityManager manager = (ActivityManager) getContext().getSystemService(Context.ACTIVITY_SERVICE);
+        boolean running = false;
+        if (manager != null) {
+            for (ActivityManager.RunningServiceInfo service : manager.getRunningServices(Integer.MAX_VALUE)) {
+                if (SafeearMonitorService.class.getName().equals(service.service.getClassName())) {
+                    running = true;
+                    break;
+                }
+            }
+        }
+        JSObject result = new JSObject();
+        result.put("armed", enabled && running);
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void startAutomaticSOS(PluginCall call) {
+        if (ContextCompat.checkSelfPermission(getContext(), Manifest.permission.SEND_SMS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            || (Build.VERSION.SDK_INT >= 31 && ContextCompat.checkSelfPermission(getContext(), Manifest.permission.BLUETOOTH_CONNECT) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            || (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            || (Build.VERSION.SDK_INT >= 29 && !hasBackgroundLocationPermission())
+            || !hasLocationPermission()) {
+            call.reject("Les autorisations SMS, Bluetooth et localisation permanente doivent être accordées avant l’activation.");
+            return;
+        }
+        JSArray numbers = call.getArray("recipients");
+        String message = call.getString("message");
+        JSObject inputRules = call.getObject("rules");
+        if (numbers == null || numbers.length() == 0 || message == null || message.trim().isEmpty() || inputRules == null) {
+            call.reject("Ajoute un contact, un message et les réglages de boutons avant l’activation.");
+            return;
+        }
+        List<String> recipients = new ArrayList<>();
+        for (int i = 0; i < numbers.length(); i++) {
+            String number = numbers.optString(i, "").trim();
+            if (number.matches("\\+?[0-9]{6,18}")) recipients.add(number);
+        }
+        if (recipients.isEmpty()) {
+            call.reject("Aucun numéro de téléphone valide.");
+            return;
+        }
+        JSArray recipientJson = new JSArray(recipients);
+        SharedPreferences prefs = getContext().getSharedPreferences(SafeearMonitorService.PREFS, Context.MODE_PRIVATE);
+        prefs.edit()
+            .putBoolean("armed", true)
+            .putString("recipients", recipientJson.toString())
+            .putString("message", message.trim())
+            .putString("rules", inputRules.toString())
+            .putLong("delay", Math.max(1000L, Math.min(3000L, call.getInt("delay", 1600))))
+            .apply();
+        try {
+            ContextCompat.startForegroundService(getContext(), new Intent(getContext(), SafeearMonitorService.class));
+            JSObject result = new JSObject();
+            result.put("armed", true);
+            call.resolve(result);
+        } catch (RuntimeException error) {
+            prefs.edit().putBoolean("armed", false).apply();
+            call.reject("Android n’a pas autorisé le démarrage du service SOS visible.", error);
+        }
+    }
+
+    @PluginMethod
+    public void stopAutomaticSOS(PluginCall call) {
+        getContext().getSharedPreferences(SafeearMonitorService.PREFS, Context.MODE_PRIVATE).edit().putBoolean("armed", false).apply();
+        getContext().stopService(new Intent(getContext(), SafeearMonitorService.class));
+        call.resolve();
+    }
+
+    private void requestBluetoothConnectPermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT >= 31 && getPermissionState("bluetoothConnect") != PermissionState.GRANTED) {
+            requestPermissionForAlias("bluetoothConnect", call, "bluetoothPermissionCallback");
+            return;
+        }
+        requestNotificationPermission(call);
+    }
+
+    private void requestNotificationPermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT >= 33 && getPermissionState("notifications") != PermissionState.GRANTED) {
+            requestPermissionForAlias("notifications", call, "notificationsPermissionCallback");
+            return;
+        }
+        resolveAutomaticPermissions(call);
+    }
+
+    private void resolveAutomaticPermissions(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("sms", ContextCompat.checkSelfPermission(getContext(), Manifest.permission.SEND_SMS) == android.content.pm.PackageManager.PERMISSION_GRANTED);
+        result.put("bluetooth", Build.VERSION.SDK_INT < 31 || ContextCompat.checkSelfPermission(getContext(), Manifest.permission.BLUETOOTH_CONNECT) == android.content.pm.PackageManager.PERMISSION_GRANTED);
+        result.put("notifications", Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED);
+        call.resolve(result);
+    }
+
+    private boolean hasBackgroundLocationPermission() {
+        return Build.VERSION.SDK_INT < 29 || ContextCompat.checkSelfPermission(getContext(), Manifest.permission.ACCESS_BACKGROUND_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED;
     }
 
     @PluginMethod
